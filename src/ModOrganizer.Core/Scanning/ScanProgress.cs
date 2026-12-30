@@ -29,4 +29,10 @@ public sealed record ScanSummary(
     /// Rows dropped because their folder is still on disk but is no longer a mod - a
     /// grouping folder after a library switched to the nested model.
     /// </summary>
-    int ObsoleteRemoved = 0);
+    int ObsoleteRemoved = 0,
+
+    /// <summary>
+    /// Archives that kept a hash the database already knew, because the same file turned up
+    /// elsewhere. A reorganised library would otherwise be re-read in full.
+    /// </summary>
+    int HashesReused = 0);

@@ -72,6 +72,43 @@ public sealed partial class RootRowViewModel : ObservableObject
     public string CountsText => $"{CategoryCount} Kategorien · {ModCount} Mods";
 }
 
+/// <summary>One folder of a library, with the switch that keeps it out of the scan.</summary>
+public sealed partial class IgnoreFolderViewModel : ObservableObject
+{
+    public IgnoreFolderViewModel(string relativePath, bool ignored, bool onDisk)
+    {
+        RelativePath = relativePath;
+        _ignored = ignored;
+        OnDisk = onDisk;
+    }
+
+    public string RelativePath { get; }
+
+    /// <summary>False for a stored entry whose folder is gone - it stays listed so it can be removed.</summary>
+    public bool OnDisk { get; }
+
+    public string Label => OnDisk ? RelativePath : $"{RelativePath}  (nicht vorhanden)";
+
+    private bool _ignored;
+
+    /// <summary>Inverted for the view: the checkbox says "scan this", not "skip this".</summary>
+    public bool Included
+    {
+        get => !_ignored;
+        set
+        {
+            if (_ignored == !value) return;
+            _ignored = !value;
+            OnPropertyChanged();
+            IncludedChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    public bool Ignored => _ignored;
+
+    public event EventHandler? IncludedChanged;
+}
+
 /// <summary>
 /// Root management. The central idea: a root is a shared *library*, and every user maps it
 /// to a folder on their own machine. Before this, a root was one absolute path for
@@ -85,6 +122,20 @@ public sealed partial class RootSettingsViewModel : ObservableObject
     public ObservableCollection<RootRowViewModel> Roots { get; } = new();
 
     [ObservableProperty] private RootRowViewModel? _selected;
+
+    /// <summary>
+    /// The top-level folders of the selected library, each with a switch that decides
+    /// whether the scan walks into it.
+    ///
+    /// One synced tree can hold material for several libraries - after the Nextcloud
+    /// reorganisation the poses sit inside the gear tree - and without this the gear
+    /// library swallows them.
+    /// </summary>
+    public ObservableCollection<IgnoreFolderViewModel> Folders { get; } = new();
+
+    public bool HasFolders => Folders.Count > 0;
+
+    partial void OnSelectedChanged(RootRowViewModel? value) => LoadFolders(value);
     [ObservableProperty] private string _statusText = "";
     [ObservableProperty] private bool _isBusy;
 
@@ -416,6 +467,67 @@ public sealed partial class RootSettingsViewModel : ObservableObject
         {
             IsBusy = false;
         }
+    }
+
+    /// <summary>
+    /// Lists what is actually on disk, plus any stored entry whose folder has since gone,
+    /// so a stale exclusion can still be switched back off.
+    /// </summary>
+    private void LoadFolders(RootRowViewModel? row)
+    {
+        foreach (var old in Folders) old.IncludedChanged -= OnFolderIncludedChanged;
+        Folders.Clear();
+
+        if (row is null) { OnPropertyChanged(nameof(HasFolders)); return; }
+
+        IReadOnlyList<string> ignored;
+        try { ignored = _roots.GetIgnores(row.Id); }
+        catch { ignored = Array.Empty<string>(); }
+
+        var names = new List<string>();
+        if (row.IsMapped && row.PathExists)
+        {
+            try
+            {
+                names.AddRange(Directory.EnumerateDirectories(row.Model.Path!)
+                    .Select(Path.GetFileName)
+                    .Where(n => !string.IsNullOrEmpty(n))!);
+            }
+            catch { /* unreadable folder: the stored entries below still show */ }
+        }
+
+        var onDisk = names.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var extra in ignored.Where(i => !onDisk.Contains(i))) names.Add(extra);
+
+        foreach (var name in names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
+        {
+            var vm = new IgnoreFolderViewModel(
+                name, ignored.Contains(name, StringComparer.OrdinalIgnoreCase), onDisk.Contains(name));
+            vm.IncludedChanged += OnFolderIncludedChanged;
+            Folders.Add(vm);
+        }
+
+        OnPropertyChanged(nameof(HasFolders));
+    }
+
+    private async void OnFolderIncludedChanged(object? sender, EventArgs e)
+    {
+        var row = Selected;
+        if (row is null || sender is not IgnoreFolderViewModel changed) return;
+
+        var ignores = Folders.Where(f => f.Ignored).Select(f => f.RelativePath).ToList();
+        await RunAsync(() => _roots.SetIgnores(row.Id, ignores), reload: false).ConfigureAwait(true);
+
+        var answer = MessageBox.Show(
+            changed.Ignored
+                ? $"„{changed.RelativePath}\" wird ab jetzt übersprungen.\n\n" +
+                  "Beim nächsten Scan verschwinden die Mods aus diesem Ordner aus der " +
+                  "Galerie. Bewertungen, Tags und Kommentare bleiben erhalten.\n\nJetzt neu scannen?"
+                : $"„{changed.RelativePath}\" wird wieder mitgescannt.\n\nJetzt neu scannen?",
+            "Ordnerauswahl geändert", MessageBoxButton.YesNo, MessageBoxImage.Question);
+
+        if (answer == MessageBoxResult.Yes)
+            await ScanAsync(row.Id, row.DisplayName).ConfigureAwait(true);
     }
 
     private async Task RunAsync(Action work, bool reload = true)

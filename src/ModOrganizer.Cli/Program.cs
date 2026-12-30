@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Dapper;
+using Npgsql;
 using ModOrganizer.Core.Health;
 using ModOrganizer.Core.Queries;
 using ModOrganizer.Core.Scanning;
@@ -48,6 +49,34 @@ if (args[0] == "tag")
         : ApplyTag(args[1], args[2], args.Skip(3).ToArray(), remove: false);
 }
 
+if (args[0] == "curation")
+{
+    if (args.Length < 3)
+    {
+        Console.Error.WriteLine("curation <connection-string> <root-id> [--apply] [--live] [--into <root-id>]");
+        return 2;
+    }
+    var curationRest = args.Skip(3).ToArray();
+    var into = curationRest.SkipWhile(a => a != "--into").Skip(1).FirstOrDefault();
+    return MigrateCuration(args[1], long.Parse(args[2]), args.Contains("--apply"),
+        fromLive: curationRest.Contains("--live"),
+        targetRootId: long.TryParse(into, out var t) ? t : long.Parse(args[2]));
+}
+
+if (args[0] == "root")
+{
+    if (args.Length < 3)
+    {
+        Console.Error.WriteLine("root <connection-string> <root-id> [--path <pfad>] [--name <name>] [--as <benutzer>]");
+        Console.Error.WriteLine("     [--ignore <ordner>] [--unignore <ordner>] [--ignores]");
+        return 2;
+    }
+    var rest = args.Skip(3).ToArray();
+    string? Opt(string flag) => rest.SkipWhile(a => a != flag).Skip(1).FirstOrDefault();
+    return ConfigureRoot(args[1], long.Parse(args[2]), Opt("--path"), Opt("--name"), Opt("--as"),
+        ignore: Opt("--ignore"), unignore: Opt("--unignore"), listIgnores: rest.Contains("--ignores"));
+}
+
 if (args[0] == "scanmode")
 {
     if (args.Length < 4)
@@ -78,6 +107,12 @@ if (args[0] == "missing")
     return Missing(args[1],
         purge: rest.Contains("--purge"),
         olderThanDays: int.TryParse(daysArg, out var d) ? d : 0);
+}
+
+if (args[0] == "counts")
+{
+    if (args.Length < 2) { Console.Error.WriteLine("counts <connection-string>"); return 2; }
+    return Counts(args[1]);
 }
 
 if (args[0] == "roots")
@@ -184,6 +219,7 @@ Console.WriteLine($"  Hashes computed : {summary.HashesComputed}");
 Console.WriteLine($"  Missing cats    : {summary.CategoriesMarkedMissing}");
 Console.WriteLine($"  Missing mods    : {summary.ModsMarkedMissing}");
 Console.WriteLine($"  Obsolete removed: {summary.ObsoleteRemoved}   (Ordner da, aber kein Mod mehr)");
+Console.WriteLine($"  Hashes reused   : {summary.HashesReused}   (Datei nur verschoben)");
 
 return 0;
 
@@ -903,6 +939,317 @@ static int Missing(string connectionString, bool purge, int olderThanDays)
     Console.WriteLine($"gesamt: {total}");
     if (!purge && total > 0)
         Console.WriteLine("(Probelauf - mit --purge wandern sie in den Papierkorb)");
+    return 0;
+}
+
+/// <summary>
+/// Carries ratings, tags, comments and links from mods whose folder has vanished over to
+/// a mod of the same name that is still there.
+///
+/// Reorganising the synced folder rewrites every category, so the scanner sees the old
+/// entries as gone and the moved ones as new. The files are the same; only their place
+/// changed. Matching is by folder name alone, and a name that occurs twice is reported
+/// rather than guessed at.
+/// </summary>
+static int MigrateCuration(string connectionString, long rootId, bool apply,
+    bool fromLive = false, long targetRootId = 0)
+{
+    if (targetRootId == 0) targetRootId = rootId;
+
+    var store = new DatabaseStore(new PostgresConnectionFactory(connectionString));
+    store.Initialize();
+
+    using var conn = store.Open();
+
+    var sources = conn.Query<(long Id, string Category, string Folder, int Rating, int Tags, int Comments, int Links)>(
+        """
+        SELECT m.id AS Id, c.name AS Category, m.folder_name AS Folder, m.rating AS Rating,
+               (SELECT COUNT(*)::int FROM mod_tags     t WHERE t.mod_id = m.id) AS Tags,
+               (SELECT COUNT(*)::int FROM mod_comments k WHERE k.mod_id = m.id) AS Comments,
+               (SELECT COUNT(*)::int FROM mod_links    l WHERE l.mod_id = m.id) AS Links
+        FROM mods m
+        JOIN categories c ON c.id = m.category_id
+        WHERE c.root_id = @r AND m.is_missing = @missing AND m.deleted_at IS NULL
+        """, new { r = rootId, missing = !fromLive }).ToList();
+
+    var worth = sources.Where(x => x.Rating > 0 || x.Tags > 0 || x.Comments > 0 || x.Links > 0).ToList();
+
+    Console.WriteLine(fromLive
+        ? $"Eintraege in #{rootId}      : {sources.Count}   (Ziel: #{targetRootId})"
+        : $"verschwundene Eintraege : {sources.Count}");
+    Console.WriteLine($"davon gepflegt          : {worth.Count}");
+    if (worth.Count == 0)
+    {
+        Console.WriteLine("nichts zu retten.");
+        return 0;
+    }
+
+    var targets = conn.Query<(long Id, string Category, string Folder)>(
+        """
+        SELECT m.id AS Id, c.name AS Category, m.folder_name AS Folder
+        FROM mods m
+        JOIN categories c ON c.id = m.category_id
+        WHERE c.root_id = @r AND m.is_missing = FALSE AND m.deleted_at IS NULL
+        """, new { r = targetRootId }).ToList();
+
+    var byName = targets
+        .GroupBy(t => t.Folder, StringComparer.OrdinalIgnoreCase)
+        .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+    // Ein Namensvergleich verliert jede umbenannte Mod, und beim Umbau einer Sammlung
+    // wird viel umbenannt. Der xxhash64 eines Archivs ueberlebt dagegen jede Umbenennung
+    // und jeden Umzug: stimmt er ueberein, ist es dieselbe Datei - bewiesen, nicht geraten.
+    var sourceHashes = HashesByMod(conn, worth.Select(w => w.Id).ToArray());
+    var targetHashes = HashesByMod(conn, targets.Select(t => t.Id).ToArray());
+    var targetById = targets.ToDictionary(t => t.Id);
+
+    var targetsByHash = new Dictionary<long, HashSet<long>>();
+    foreach (var (modId, hashes) in targetHashes)
+    {
+        foreach (var h in hashes)
+        {
+            if (!targetsByHash.TryGetValue(h, out var owners))
+                targetsByHash[h] = owners = new HashSet<long>();
+            owners.Add(modId);
+        }
+    }
+
+    var moved = 0;
+    var ambiguous = 0;
+    var unmatched = 0;
+    var byHashCount = 0;
+
+    foreach (var src in worth.OrderBy(x => x.Folder, StringComparer.OrdinalIgnoreCase))
+    {
+        var what = $"{src.Rating} Sterne, {src.Tags} Tags, {src.Comments} Kommentare, {src.Links} Links";
+
+        List<(long Id, string Category, string Folder)>? candidates = null;
+        var how = "Name";
+
+        if (byName.TryGetValue(src.Folder, out var named))
+        {
+            candidates = named;
+        }
+        else if (sourceHashes.TryGetValue(src.Id, out var mine) && mine.Count > 0)
+        {
+            // Wie viele der eigenen Archive jeder Kandidat teilt. Das Maximum gewinnt;
+            // ein Gleichstand bleibt mehrdeutig, statt eine Muenze zu werfen.
+            var shared = new Dictionary<long, int>();
+            foreach (var h in mine)
+            {
+                if (!targetsByHash.TryGetValue(h, out var owners)) continue;
+                foreach (var id in owners) shared[id] = shared.GetValueOrDefault(id) + 1;
+            }
+
+            if (shared.Count > 0)
+            {
+                var best = shared.Values.Max();
+                candidates = shared.Where(kv => kv.Value == best)
+                    .Select(kv => targetById[kv.Key]).ToList();
+                how = $"Hash {best}/{mine.Count}";
+            }
+        }
+
+        // Im --live-Modus auf dieselbe Bibliothek faende sich jeder Eintrag selbst.
+        candidates = candidates?.Where(c => c.Id != src.Id).ToList();
+        if (candidates is { Count: 0 }) candidates = null;
+
+        if (candidates is null)
+        {
+            Console.WriteLine($"  NICHT GEFUNDEN  {src.Folder}   ({what})");
+            unmatched++;
+            continue;
+        }
+
+        if (candidates.Count > 1)
+        {
+            Console.WriteLine($"  MEHRDEUTIG      {src.Folder}   ({what}, ueber {how})");
+            foreach (var c in candidates) Console.WriteLine($"                     -> {c.Category}\\{c.Folder}");
+            ambiguous++;
+            continue;
+        }
+
+        var dst = candidates[0];
+        Console.WriteLine($"  {src.Category}  ->  {dst.Category}   [{how}]");
+        Console.WriteLine($"     {src.Folder}");
+        if (!string.Equals(src.Folder, dst.Folder, StringComparison.OrdinalIgnoreCase))
+            Console.WriteLine($"     -> {dst.Folder}");
+        Console.WriteLine($"     ({what})");
+        moved++;
+        if (how != "Name") byHashCount++;
+
+        if (!apply) continue;
+
+        using var tx = conn.BeginTransaction();
+
+        conn.Execute(
+            """
+            INSERT INTO mod_tags(mod_id, tag_id, added_at, added_by)
+            SELECT @dst, tag_id, added_at, added_by FROM mod_tags WHERE mod_id = @src
+            ON CONFLICT (mod_id, tag_id) DO NOTHING
+            """, new { src = src.Id, dst = dst.Id }, tx);
+
+        conn.Execute("UPDATE mod_comments SET mod_id = @dst WHERE mod_id = @src",
+            new { src = src.Id, dst = dst.Id }, tx);
+
+        conn.Execute("UPDATE mod_links SET mod_id = @dst WHERE mod_id = @src",
+            new { src = src.Id, dst = dst.Id }, tx);
+
+        // Eine vorhandene Bewertung am Ziel wird nicht ueberschrieben.
+        conn.Execute(
+            "UPDATE mods SET rating = @v WHERE id = @dst AND rating = 0 AND @v > 0",
+            new { dst = dst.Id, v = src.Rating }, tx);
+
+        tx.Commit();
+    }
+
+    Console.WriteLine();
+    Console.WriteLine($"uebertragbar: {moved} (davon {byHashCount} ueber Archiv-Hash)   mehrdeutig: {ambiguous}   nicht gefunden: {unmatched}");
+    Console.WriteLine(apply
+        ? "-> uebertragen. Die alten Eintraege bleiben als 'fehlend' stehen und koennen aufgeraeumt werden."
+        : "-> Probelauf. Mit --apply wird uebertragen.");
+    return 0;
+}
+
+/// <summary>
+/// Where every row of a library stands: live, flagged missing, or in the trash. A scan
+/// summary reports what it did, which is not the same as what is now there.
+/// </summary>
+static int Counts(string connectionString)
+{
+    var store = new DatabaseStore(new PostgresConnectionFactory(connectionString));
+    store.Initialize();
+    using var conn = store.Open();
+
+    var rows = conn.Query<(long Id, string Name, int Cats, int CatsMissing,
+                           int Live, int Missing, int Trashed)>(
+        """
+        SELECT r.id AS Id, r.display_name AS Name,
+               (SELECT COUNT(*)::int FROM categories c WHERE c.root_id = r.id) AS Cats,
+               (SELECT COUNT(*)::int FROM categories c WHERE c.root_id = r.id AND c.is_missing) AS CatsMissing,
+               (SELECT COUNT(*)::int FROM mods m JOIN categories c ON c.id = m.category_id
+                 WHERE c.root_id = r.id AND m.deleted_at IS NULL AND NOT m.is_missing) AS Live,
+               (SELECT COUNT(*)::int FROM mods m JOIN categories c ON c.id = m.category_id
+                 WHERE c.root_id = r.id AND m.deleted_at IS NULL AND m.is_missing) AS Missing,
+               (SELECT COUNT(*)::int FROM mods m JOIN categories c ON c.id = m.category_id
+                 WHERE c.root_id = r.id AND m.deleted_at IS NOT NULL) AS Trashed
+        FROM roots r ORDER BY r.id
+        """).ToList();
+
+    Console.WriteLine($"{"Bibliothek",-22} {"Kat.",6} {"Kat.fehlt",10} {"aktiv",8} {"fehlend",8} {"Papierkorb",11}");
+    foreach (var r in rows)
+        Console.WriteLine($"#{r.Id} {r.Name,-18} {r.Cats,6} {r.CatsMissing,10} {r.Live,8} {r.Missing,8} {r.Trashed,11}");
+
+    return 0;
+}
+
+/// <summary>
+/// Every archive hash a mod owns, keyed by mod. Only archives carry a hash, which is what
+/// makes this a usable fingerprint: a mod is its archives, and those survive a rename.
+/// </summary>
+static Dictionary<long, List<long>> HashesByMod(NpgsqlConnection conn, long[] modIds)
+{
+    var map = new Dictionary<long, List<long>>();
+    if (modIds.Length == 0) return map;
+
+    var rows = conn.Query<(long ModId, long Hash)>(
+        """
+        SELECT mod_id AS ModId, xxhash64 AS Hash
+        FROM mod_files
+        WHERE mod_id = ANY(@ids) AND xxhash64 IS NOT NULL
+        """, new { ids = modIds });
+
+    foreach (var r in rows)
+    {
+        if (!map.TryGetValue(r.ModId, out var list))
+            map[r.ModId] = list = new List<long>();
+        if (!list.Contains(r.Hash)) list.Add(r.Hash);
+    }
+    return map;
+}
+
+/// <summary>
+/// Repoints or renames a library. Used when the synced folder itself moves - a new drive
+/// letter or a reorganised tree - which would otherwise mean clicking through the settings
+/// window on every machine.
+/// </summary>
+static int ConfigureRoot(string connectionString, long rootId, string? path, string? name, string? who,
+    string? ignore = null, string? unignore = null, bool listIgnores = false)
+{
+    var store = new DatabaseStore(new PostgresConnectionFactory(connectionString));
+    store.Initialize();
+
+    Guid? uid = null;
+    if (who is not null)
+    {
+        using var lookup = store.Open();
+        var row = lookup.QuerySingleOrDefault<(Guid Id, string? Name)>(
+            """
+            SELECT id AS Id, COALESCE(display_name, email) AS Name FROM users
+            WHERE id::text = @w OR email = @w OR display_name = @w
+            """, new { w = who });
+        if (row.Id == Guid.Empty) { Console.Error.WriteLine($"kein Benutzer '{who}'"); return 2; }
+        uid = row.Id;
+        Console.WriteLine($"als {row.Name}");
+    }
+
+    var roots = new RootService(store, uid is null ? null : new FakeUser(uid.Value, who!));
+
+    if (name is not null)
+    {
+        roots.Rename(rootId, name);
+        Console.WriteLine($"Name   -> {name}");
+    }
+
+    if (path is not null)
+    {
+        if (!Directory.Exists(path))
+            Console.WriteLine($"WARNUNG: '{path}' existiert auf diesem PC nicht");
+
+        roots.SetPath(rootId, path);
+
+        // Der urspruengliche Pfad ist der Hinweis, an dem andere Benutzer ihre Zuordnung
+        // automatisch finden - der muss mitwandern, sonst zeigt er ins Leere.
+        using var conn = store.Open();
+        conn.Execute("UPDATE roots SET path = @p WHERE id = @r", new { p = path, r = rootId });
+        Console.WriteLine($"Pfad   -> {path}");
+    }
+
+    if (ignore is not null || unignore is not null)
+    {
+        var current = roots.GetIgnores(rootId).ToList();
+        var mapped = roots.GetAll().FirstOrDefault(r => r.Id == rootId)?.Path;
+
+        if (ignore is not null)
+        {
+            var entry = RootService.NormalizeIgnore(ignore, mapped);
+            if (!current.Contains(entry, StringComparer.OrdinalIgnoreCase)) current.Add(entry);
+            Console.WriteLine($"ignoriert  + {entry}");
+        }
+
+        if (unignore is not null)
+        {
+            var entry = RootService.NormalizeIgnore(unignore, mapped);
+            current.RemoveAll(c => string.Equals(c, entry, StringComparison.OrdinalIgnoreCase));
+            Console.WriteLine($"ignoriert  - {entry}");
+        }
+
+        roots.SetIgnores(rootId, current);
+        listIgnores = true;
+    }
+
+    if (listIgnores)
+    {
+        var list = roots.GetIgnores(rootId);
+        Console.WriteLine(list.Count == 0
+            ? "ignorierte Ordner: keine"
+            : "ignorierte Ordner: " + string.Join(", ", list));
+        Console.WriteLine("Danach neu scannen, damit die Auswahl greift.");
+    }
+
+    foreach (var r in roots.GetAll().Where(r => r.Id == rootId))
+        Console.WriteLine($"#{r.Id} {r.DisplayName}: {r.StatusText}, scan_mode={r.ScanMode}, {r.Path ?? "-"}");
+
     return 0;
 }
 

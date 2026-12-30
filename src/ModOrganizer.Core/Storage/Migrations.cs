@@ -448,6 +448,26 @@ internal static class Migrations
         UPDATE mod_files SET kind = 5
         WHERE kind <> 5 AND lower(relative_path) LIKE '%.pose';
         """),
+
+        // v12: folders a library leaves alone.
+        //
+        // One synced tree can hold things that belong to different libraries. After the
+        // Nextcloud reorganisation every category sits under one "Mods" folder, poses
+        // included - but poses want their own library, with its own nesting and its own
+        // sidebar, not 1500 extra entries in the gear library.
+        //
+        // The path is stored relative to the root and separator-normalised to '/', so the
+        // same row means the same folder on a machine that mounts the tree elsewhere.
+        // That is the whole point: the ignore list is shared, like every other decision
+        // about a library, while the mount point stays per user.
+        (12, """
+        CREATE TABLE IF NOT EXISTS root_ignores (
+            root_id       BIGINT NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+            relative_path TEXT   NOT NULL,
+            added_at      TEXT   NOT NULL,
+            PRIMARY KEY (root_id, relative_path)
+        );
+        """),
     };
 
     public static int CurrentVersion(NpgsqlConnection conn)
@@ -476,6 +496,7 @@ internal static class Migrations
         // idempotent, but one that is not would corrupt the schema - and a session-level
         // advisory lock costs a single round trip to rule that out for good.
         Execute(conn, $"SELECT pg_advisory_lock({MigrationLockKey})");
+
         try
         {
             ApplyPending(conn);
