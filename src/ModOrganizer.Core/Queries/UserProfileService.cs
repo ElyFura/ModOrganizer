@@ -12,7 +12,7 @@ public sealed record UserProfile(Guid Id, string? Email, string DisplayName, str
 /// editor badge on a card, comments, the activity feed.
 ///
 /// The row is created by a trigger on sign-up and falls back to the email address when
-/// Supabase carries no display_name - which is why a second user shows up as
+/// the account carries no display_name - which is why a second user shows up as
 /// "info@example.com" everywhere until they pick a name here.
 /// </summary>
 public sealed class UserProfileService

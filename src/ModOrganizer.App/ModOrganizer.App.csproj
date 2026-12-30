@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
     <ProjectReference Include="..\ModOrganizer.Core\ModOrganizer.Core.csproj" />
@@ -11,7 +11,6 @@
     <PackageReference Include="Serilog.Extensions.Hosting" Version="8.0.0" />
     <PackageReference Include="Serilog.Sinks.Debug" Version="3.0.0" />
     <PackageReference Include="Serilog.Sinks.File" Version="6.0.0" />
-    <PackageReference Include="Supabase" Version="1.1.1" />
     <PackageReference Include="System.IO.Hashing" Version="8.0.0" />
   </ItemGroup>
 
@@ -27,9 +26,9 @@
       neuesten GitHub-Release. Vor einem Release hier hochzaehlen und denselben Wert als
       Tag verwenden (v1.1.0), sonst haelt sich die App fuer aktuell.
     -->
-    <Version>1.1.1</Version>
-    <AssemblyVersion>1.1.1.0</AssemblyVersion>
-    <FileVersion>1.1.1.0</FileVersion>
+    <Version>1.2.0</Version>
+    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <FileVersion>1.2.0.0</FileVersion>
     <Product>FFXIV Mod Organizer</Product>
   </PropertyGroup>
 
@@ -49,5 +48,29 @@
     <DebugType>embedded</DebugType>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
+
+  <!--
+    Eingebettete Konfiguration: Liegt appsettings.build.json neben dieser Datei, wandert
+    sie in die exe. Beim Start gewinnen ihre Werte ueber die lokale appsettings.json, so
+    bekommt jede neue Version den Server mit, ohne dass jemand die Datei anfassen muss.
+    Vorlage: appsettings.build.example.json. Die Datei selbst ist gitignored; der
+    Release-Workflow schreibt sie aus dem Secret APPSETTINGS_BUILD_JSON.
+
+    Die exe ist oeffentlich herunterladbar. Ein Passwort darin waere fuer jeden lesbar,
+    deshalb bricht der Build ab, sobald die Datei eines enthaelt.
+  -->
+  <PropertyGroup>
+    <BuildConfigFile>$(MSBuildProjectDirectory)\appsettings.build.json</BuildConfigFile>
+  </PropertyGroup>
+
+  <ItemGroup Condition="Exists('$(BuildConfigFile)')">
+    <EmbeddedResource Include="$(BuildConfigFile)" LogicalName="ModOrganizer.appsettings.build.json" />
+  </ItemGroup>
+
+  <Target Name="CheckBuildConfig" BeforeTargets="BeforeBuild" Condition="Exists('$(BuildConfigFile)')">
+    <Error Condition="$([System.Text.RegularExpressions.Regex]::IsMatch($([System.IO.File]::ReadAllText('$(BuildConfigFile)')), '(?i)(password|pwd|psw)\s*='))"
+           Text="appsettings.build.json enthaelt ein Passwort. Die exe ist oeffentlich - nur Server und Datenbank eintragen, Benutzer und Passwort fragt die App beim Anmelden ab." />
+    <Message Importance="high" Text="Eingebettete Konfiguration: $(BuildConfigFile)" />
+  </Target>
 
 </Project>

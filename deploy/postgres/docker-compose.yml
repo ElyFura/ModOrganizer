@@ -1,0 +1,32 @@
+# Postgres-Server für den FFXIV Mod Organizer.
+#
+#   1. .env neben dieser Datei anlegen:  POSTGRES_PASSWORD=<langes Admin-Passwort>
+#      optional:                         MO_PORT=5433   (wenn 5432 belegt ist)
+#   2. docker compose up -d
+#
+# Beim allerersten Start (leeres Volume) erzeugt initdb/10-ssl.sh ein selbstsigniertes
+# Zertifikat und erzwingt SSL für alle Verbindungen von außen, initdb/20-setup.sql legt
+# die Besitzer-Rolle mo_app an. Benutzer kommen danach mit add-user.sql dazu.
+services:
+  postgres:
+    image: postgres:17
+    container_name: mo-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD in .env setzen}
+      POSTGRES_DB: modorganizer
+    ports:
+      # MO_PORT in .env, falls 5432 auf dem Rechner schon belegt ist.
+      - "${MO_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d modorganizer"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:

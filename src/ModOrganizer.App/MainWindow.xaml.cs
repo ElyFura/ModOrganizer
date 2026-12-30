@@ -245,7 +245,6 @@ public partial class MainWindow : Window
     }
 
     // --- Drag/Drop: image onto a single mod card ---
-    private static readonly string[] ImageExtensions = { ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif" };
 
     private void Card_DragOver(object sender, DragEventArgs e)
     {
@@ -260,7 +259,7 @@ public partial class MainWindow : Window
         if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
 
         var files = (string[])e.Data.GetData(DataFormats.FileDrop);
-        var images = files.Where(p => ImageExtensions.Contains(Path.GetExtension(p).ToLowerInvariant())).ToArray();
+        var images = files.Where(Core.Scanning.FileClassifier.IsImage).ToArray();
         if (images.Length == 0) return;
 
         card.NotifyDropped(images);
@@ -271,6 +270,6 @@ public partial class MainWindow : Window
     {
         if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return false;
         var files = (string[])e.Data.GetData(DataFormats.FileDrop);
-        return files.Any(p => ImageExtensions.Contains(Path.GetExtension(p).ToLowerInvariant()));
+        return files.Any(Core.Scanning.FileClassifier.IsImage);
     }
 }

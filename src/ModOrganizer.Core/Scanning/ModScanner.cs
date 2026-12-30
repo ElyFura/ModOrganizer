@@ -105,7 +105,8 @@ public sealed class ModScanner
 
         // 1. Read the whole tree first. No DB work while we are I/O bound on the disk.
         var nested = string.Equals(root.ScanMode, "auto", StringComparison.OrdinalIgnoreCase);
-        var disk = ReadFromDisk(root.Path!, nested, progress, ct);
+        var ignores = ReadIgnores(conn, rootId, ct);
+        var disk = ReadFromDisk(root.Path!, nested, ignores, progress, ct);
 
         var filesSeen = disk.Sum(c => c.Mods.Sum(m => m.Files.Count));
         var modsSeen = disk.Sum(c => c.Mods.Count);
@@ -119,7 +120,9 @@ public sealed class ModScanner
         //    same root (the other user, or this app's own folder watcher) fail with
         //    "Exception while reading from stream" once the 30 s command timeout expired.
         var known = ReadKnownFiles(conn, rootId, ct);
-        var hashes = ComputeHashes(disk, known, progress, ct, out var hashesComputed);
+        var knownHashes = ReadKnownHashes(conn, ct);
+        var hashes = ComputeHashes(disk, known, knownHashes, progress, ct,
+            out var hashesComputed, out var hashesReused);
 
         // 3. Reconcile. Every write in one transaction, and nothing slow inside it.
         using var tx = conn.BeginTransaction();
@@ -166,7 +169,7 @@ public sealed class ModScanner
         return new ScanSummary(
             disk.Count, modsSeen, filesSeen, hashesComputed,
             catsMissing, missing.Marked, sw.Elapsed,
-            missing.Vanished, missing.Skipped, missing.Obsolete);
+            missing.Vanished, missing.Skipped, missing.Obsolete, hashesReused);
     }
 
     /// <summary>
@@ -207,11 +210,13 @@ public sealed class ModScanner
     /// what the fixed mode did.
     /// </summary>
     private static void CollectNested(
-        string rootPath, string dir, int depth, List<(string Category, string ModDir)> into, CancellationToken ct)
+        string rootPath, string dir, int depth, List<(string Category, string ModDir)> into,
+        HashSet<string> ignores, CancellationToken ct)
     {
         foreach (var child in Directory.EnumerateDirectories(dir).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
         {
             ct.ThrowIfCancellationRequested();
+            if (IsIgnored(rootPath, child, ignores)) continue;
 
             if (depth >= MaxNestedDepth || LooksLikeMod(child))
             {
@@ -220,13 +225,48 @@ public sealed class ModScanner
             }
             else
             {
-                CollectNested(rootPath, child, depth + 1, into, ct);
+                CollectNested(rootPath, child, depth + 1, into, ignores, ct);
             }
         }
     }
 
+    /// <summary>
+    /// Folders the library has been told to walk past, as paths relative to the root.
+    /// </summary>
+    private static HashSet<string> ReadIgnores(NpgsqlConnection conn, long rootId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return conn.Query<string>(
+            new CommandDefinition(
+                "SELECT relative_path FROM root_ignores WHERE root_id = @r",
+                new { r = rootId }, cancellationToken: ct))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// True when <paramref name="dir"/> is an ignored folder, or sits below one. Comparing
+    /// the whole relative path rather than just the folder name keeps "11 Posen" from also
+    /// silencing a "11 Posen" that happens to exist inside some modder's collection.
+    /// </summary>
+    internal static bool IsIgnored(string rootPath, string dir, HashSet<string> ignores)
+    {
+        if (ignores.Count == 0) return false;
+
+        var rel = Path.GetRelativePath(rootPath, dir).Replace('\\', '/').Trim('/');
+        if (rel.Length == 0 || rel == ".") return false;
+        if (ignores.Contains(rel)) return true;
+
+        // A folder below an ignored one is ignored too, so the walk never descends into it.
+        for (var cut = rel.LastIndexOf('/'); cut > 0; cut = rel.LastIndexOf('/', cut - 1))
+        {
+            if (ignores.Contains(rel[..cut])) return true;
+        }
+        return false;
+    }
+
     private static List<DiskCategory> ReadFromDisk(
-        string rootPath, bool nested, IProgress<ScanProgress>? progress, CancellationToken ct)
+        string rootPath, bool nested, HashSet<string> ignores,
+        IProgress<ScanProgress>? progress, CancellationToken ct)
     {
         var result = new List<DiskCategory>();
 
@@ -237,17 +277,19 @@ public sealed class ModScanner
         foreach (var topDir in Directory.EnumerateDirectories(rootPath).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
         {
             ct.ThrowIfCancellationRequested();
+            if (IsIgnored(rootPath, topDir, ignores)) continue;
 
             if (!nested)
             {
                 byCategory.Add((Path.GetFileName(topDir), topDir,
                     Directory.EnumerateDirectories(topDir)
+                        .Where(d => !IsIgnored(rootPath, d, ignores))
                         .OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList()));
                 continue;
             }
 
             var found = new List<(string Category, string ModDir)>();
-            CollectNested(rootPath, topDir, 1, found, ct);
+            CollectNested(rootPath, topDir, 1, found, ignores, ct);
 
             foreach (var group in found.GroupBy(f => f.Category, StringComparer.OrdinalIgnoreCase))
             {
@@ -542,12 +584,48 @@ public sealed class ModScanner
     }
 
     /// <summary>
+    /// Every archive hash the database already holds, keyed by file name, size and
+    /// timestamp rather than by location.
+    ///
+    /// Reorganising the library moves files without changing them. Re-reading 386 GB to
+    /// recompute hashes that are already known takes hours, so a file that matches one of
+    /// these in all three respects inherits its hash. That is the same assumption the
+    /// scanner already makes when it calls a file unchanged in place - only without
+    /// requiring it to have stayed put.
+    /// </summary>
+    private static Dictionary<(string Name, long Size, string Mtime), long> ReadKnownHashes(
+        NpgsqlConnection conn, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var rows = conn.Query<(string Rel, long Size, string? Mtime, long Hash)>(
+            new CommandDefinition(
+                """
+                SELECT relative_path AS Rel, size_bytes AS Size, mtime AS Mtime, xxhash64 AS Hash
+                FROM mod_files
+                WHERE xxhash64 IS NOT NULL AND mtime IS NOT NULL
+                """,
+                commandTimeout: BulkCommandTimeoutSeconds,
+                cancellationToken: ct));
+
+        var map = new Dictionary<(string, long, string), long>();
+        foreach (var r in rows)
+        {
+            var name = r.Rel.Contains('/') ? r.Rel[(r.Rel.LastIndexOf('/') + 1)..] : r.Rel;
+            map[(name.ToLowerInvariant(), r.Size, r.Mtime!)] = r.Hash;
+        }
+        return map;
+    }
+
+    /// <summary>
     /// Hashes every archive whose size or timestamp changed, plus any that never got a
     /// hash. Runs with no transaction open and no database connection in use.
     /// </summary>
     private static Dictionary<string, long?> ComputeHashes(
         List<DiskCategory> disk, Dictionary<FileKey, KnownFile> known,
-        IProgress<ScanProgress>? progress, CancellationToken ct, out int hashesComputed)
+        Dictionary<(string Name, long Size, string Mtime), long> knownHashes,
+        IProgress<ScanProgress>? progress, CancellationToken ct,
+        out int hashesComputed, out int hashesReused)
     {
         var todo = new List<DiskFile>();
 
@@ -563,24 +641,49 @@ public sealed class ModScanner
                     known.TryGetValue(new FileKey(category.Name, mod.FolderName, file.Rel), out var prev);
                     var unchanged = prev.Mtime is not null && prev.Size == file.Size && prev.Mtime == file.Mtime;
 
-                    if (!unchanged || prev.Hash is null) todo.Add(file);
+                    if (unchanged && prev.Hash is not null) continue;
+                    todo.Add(file);
                 }
             }
         }
 
         var result = new Dictionary<string, long?>();
         hashesComputed = 0;
+        hashesReused = 0;
+
+        // Anything the database has seen before under any name or folder.
+        var stillToRead = new List<DiskFile>(todo.Count);
+        foreach (var file in todo)
+        {
+            var name = System.IO.Path.GetFileName(file.AbsPath).ToLowerInvariant();
+            if (knownHashes.TryGetValue((name, file.Size, file.Mtime), out var hash))
+            {
+                result[file.AbsPath] = hash;
+                hashesReused++;
+            }
+            else
+            {
+                stillToRead.Add(file);
+            }
+        }
+
+        todo = stillToRead;
         if (todo.Count == 0) return result;
 
         var bag = new ConcurrentBag<(string Path, long? Hash)>();
         var computed = 0;
         var done = 0;
 
+        // Reading a dozen archives at once is the fastest thing you can do on an SSD and
+        // the slowest on a spinning disk, where the head then seeks between the streams
+        // instead of reading. Ask the device which one it is.
+        var parallelism = StorageProbe.ReadParallelism(todo[0].AbsPath);
+
         Parallel.ForEach(todo,
             new ParallelOptions
             {
                 CancellationToken = ct,
-                MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount)
+                MaxDegreeOfParallelism = parallelism
             },
             file =>
             {
@@ -593,7 +696,7 @@ public sealed class ModScanner
 
                 var n = Interlocked.Increment(ref done);
                 if (n % 16 == 0)
-                    progress?.Report(new ScanProgress("Hashing", file.Rel, n, todo.Count, n));
+                    progress?.Report(new ScanProgress($"Hashing ({parallelism}x)", file.Rel, n, todo.Count, n));
             });
 
         hashesComputed = computed;
@@ -831,7 +934,12 @@ public sealed class ModScanner
         }
 
         // Obsolete rows are dropped, but only when nothing of the user's own work hangs off
-        // them. Anything rated, tagged or commented is left for a human to look at.
+        // them. Anything rated, tagged, commented or linked is left for a human to look at.
+        //
+        // Links belong in that list as surely as the rest: a saved source URL is work, and
+        // mod_links cascades, so deleting the row takes the URL with it silently. The
+        // curation report has always counted links as worth keeping - this is the same
+        // judgement, applied where it actually destroys something.
         var removed = 0;
         if (obsolete.Count > 0)
         {
@@ -842,6 +950,7 @@ public sealed class ModScanner
                   AND m.rating = 0
                   AND NOT EXISTS (SELECT 1 FROM mod_tags     t WHERE t.mod_id = m.id)
                   AND NOT EXISTS (SELECT 1 FROM mod_comments k WHERE k.mod_id = m.id)
+                  AND NOT EXISTS (SELECT 1 FROM mod_links    l WHERE l.mod_id = m.id)
                 """, new { ids = obsolete.ToArray() }, tx);
         }
 

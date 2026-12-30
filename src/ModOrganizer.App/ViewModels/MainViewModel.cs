@@ -926,13 +926,12 @@ public sealed partial class MainViewModel : ObservableObject
         var targetFolder = vm.Model.FolderAbsPath;
         if (!Directory.Exists(targetFolder)) return;
 
-        var imageExtensions = new[] { ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif" };
         bool any = false;
         foreach (var file in files)
         {
             if (!File.Exists(file)) continue;
             var ext = Path.GetExtension(file).ToLowerInvariant();
-            if (!imageExtensions.Contains(ext)) continue;
+            if (!Core.Scanning.FileClassifier.IsImage(file)) continue;
 
             var stem = vm.FolderName;
             var dest = Path.Combine(targetFolder, stem + ext);
@@ -1181,32 +1180,35 @@ public sealed partial class MainViewModel : ObservableObject
     /// login screen once a session had been remembered — you had to delete token.dat.
     /// </summary>
     [RelayCommand]
-    private async Task SignOut()
+    private void SignOut()
     {
-        var supabase = _sp.GetService<SupabaseClientProvider>();
-        if (supabase is null || !supabase.IsConfigured)
+        var auth = _sp.GetService<PostgresAuth>();
+        if (auth is null || !auth.NeedsCredentials)
         {
-            MessageBox.Show("Ohne Supabase-Konfiguration läuft die App im Offline-Modus.",
+            MessageBox.Show(
+                "Benutzer und Passwort stehen direkt in appsettings.json. Abmelden ist so nicht möglich.",
                 "Abmelden", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
 
         if (MessageBox.Show(
-                "Abmelden und zum Login zurück?\n\n" +
-                "Die Email bleibt gespeichert, beim nächsten Anmelden ist nur das Passwort nötig.",
+                "Abmelden? Die App startet dafür neu.\n\n" +
+                "Der Benutzername bleibt gespeichert, beim nächsten Anmelden ist nur das Passwort nötig.",
                 "Abmelden", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
 
-        try { await supabase.SignOutAsync().ConfigureAwait(true); }
-        catch (Exception ex) { _log.LogWarning(ex, "Sign-out failed"); }
+        auth.SignOut();
 
-        RefreshAccountLabel();
+        // Every pooled connection is logged in as the old role, so a clean restart is the
+        // only honest way to switch users.
+        try
+        {
+            if (Environment.ProcessPath is { } exe)
+                System.Diagnostics.Process.Start(exe);
+        }
+        catch (Exception ex) { _log.LogWarning(ex, "Restart after sign-out failed"); }
 
-        var login = new Views.LoginWindow(supabase) { Owner = Application.Current.MainWindow };
-        login.ShowDialog();
-
-        RefreshAccountLabel();
-        if (login.SignedIn) await LoadAsync().ConfigureAwait(true);
+        Application.Current.Shutdown();
     }
 
     [RelayCommand]

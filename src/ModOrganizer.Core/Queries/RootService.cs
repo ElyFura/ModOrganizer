@@ -282,6 +282,82 @@ public sealed class RootService
             new { m = nested ? "auto" : "fixed", r = rootId });
     }
 
+    /// <summary>
+    /// The folders this library walks past. Paths are relative to the root and use '/',
+    /// so they mean the same folder on every machine that syncs the tree.
+    /// </summary>
+    public IReadOnlyList<string> GetIgnores(long rootId)
+    {
+        using var conn = _store.Open();
+        return conn.Query<string>(
+            "SELECT relative_path FROM root_ignores WHERE root_id = @r ORDER BY relative_path",
+            new { r = rootId }).ToList();
+    }
+
+    /// <summary>
+    /// Replaces the ignore list in one go, and marks the library for a rebuild.
+    ///
+    /// The rebuild flag matters: dropping a folder from a library makes every mod below it
+    /// vanish at once, which is exactly what the half-synced-folder guard is built to
+    /// refuse. Here the loss is intended, so the next scan is allowed to go through with it.
+    /// </summary>
+    public void SetIgnores(long rootId, IEnumerable<string> relativePaths)
+    {
+        var cleaned = relativePaths
+            .Select(p => NormalizeIgnore(p))
+            .Where(p => p.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        using var conn = _store.Open();
+        using var tx = conn.BeginTransaction();
+
+        var before = conn.Query<string>(
+            "SELECT relative_path FROM root_ignores WHERE root_id = @r", new { r = rootId }, tx).ToList();
+
+        conn.Execute("DELETE FROM root_ignores WHERE root_id = @r", new { r = rootId }, tx);
+
+        if (cleaned.Length > 0)
+        {
+            conn.Execute(
+                """
+                INSERT INTO root_ignores(root_id, relative_path, added_at)
+                SELECT @r, UNNEST(@paths::text[]), @t
+                ON CONFLICT DO NOTHING
+                """,
+                new { r = rootId, paths = cleaned, t = DateTimeOffset.UtcNow.ToString("o") }, tx);
+        }
+
+        var changed = before.Count != cleaned.Length
+            || !before.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+                      .SequenceEqual(cleaned.OrderBy(x => x, StringComparer.OrdinalIgnoreCase),
+                                     StringComparer.OrdinalIgnoreCase);
+
+        if (changed)
+            conn.Execute("UPDATE roots SET scan_mode_dirty = TRUE WHERE id = @r", new { r = rootId }, tx);
+
+        tx.Commit();
+    }
+
+    /// <summary>
+    /// Brings a user-supplied folder into the stored shape: relative, '/' separators, no
+    /// leading or trailing slash. An absolute path below the root is accepted too, because
+    /// that is what a folder picker hands over.
+    /// </summary>
+    public static string NormalizeIgnore(string path, string? rootPath = null)
+    {
+        var value = (path ?? string.Empty).Trim();
+        if (value.Length == 0) return string.Empty;
+
+        if (rootPath is { Length: > 0 }
+            && value.StartsWith(rootPath, StringComparison.OrdinalIgnoreCase))
+        {
+            value = value[rootPath.Length..];
+        }
+
+        return value.Replace('\\', '/').Trim('/', ' ');
+    }
+
     public sealed record RootMapProposal(
         long RootId, string DisplayName, string ReferencePath, string? ResolvedPath, bool AlreadyMapped);
 

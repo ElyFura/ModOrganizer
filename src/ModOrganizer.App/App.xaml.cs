@@ -60,6 +60,14 @@ public partial class App : Application
 
         Directory.CreateDirectory(LogFolder);
 
+        // Configured before the host: the login runs before it exists and its failures
+        // are exactly what the log is needed for.
+        Log.Logger = new LoggerConfiguration()
+            .MinimumLevel.Debug()
+            .WriteTo.Debug()
+            .WriteTo.File(Path.Combine(LogFolder, "app-.log"), rollingInterval: RollingInterval.Day)
+            .CreateLogger();
+
         DispatcherUnhandledException += (s, args) =>
         {
             Log.Error(args.Exception, "Unhandled dispatcher exception");
@@ -91,34 +99,35 @@ public partial class App : Application
             }
             config.Save();
         }
-        // If Supabase URL is given but Anon Key is empty, prompt for it — otherwise
-        // auth/realtime silently stays disabled and the user wonders why.
-        if (!string.IsNullOrWhiteSpace(config.Supabase.Url) && string.IsNullOrWhiteSpace(config.Supabase.AnonKey))
+
+        // Phase A: log in. Each person has their own Postgres role, so the credentials
+        // have to be known before the connection pool can be built. Shown whenever there
+        // is no remembered password; with "Angemeldet bleiben" off (the default) that is
+        // every start, with the user name prefilled.
+        var tokens = new TokenStore();
+        var auth = new PostgresAuth(config, tokens);
+        if (auth.NeedsCredentials && !await auth.TryRestoreAsync())
         {
-            MessageBox.Show(
-                "Supabase URL ist gesetzt, aber der Anon Key fehlt.\n\n" +
-                "Hol ihn aus Supabase Studio → Settings → API → Project API keys → 'anon public' " +
-                "und trag ihn im nächsten Dialog ein. Ohne Key läuft die App im Offline-Modus (kein Login, keine Live-Sync).",
-                "Supabase Anon Key fehlt", MessageBoxButton.OK, MessageBoxImage.Information);
-            var dlg = new Views.ConfigSetupWindow(config);
-            if (dlg.ShowDialog() == true) config.Save();
+            var login = new Views.LoginWindow(auth);
+            if (login.ShowDialog() != true)
+            {
+                Shutdown();
+                return;
+            }
         }
 
         _host = Host.CreateDefaultBuilder()
-            .UseSerilog((_, lc) => lc
-                .MinimumLevel.Debug()
-                .WriteTo.Debug()
-                .WriteTo.File(Path.Combine(LogFolder, "app-.log"), rollingInterval: RollingInterval.Day))
+            .UseSerilog()
             .ConfigureServices(services =>
             {
                 services.AddSingleton(config);
                 services.AddSingleton<IDatabaseConnectionFactory>(_ =>
-                    new PostgresConnectionFactory(config.Postgres.ConnectionString));
+                    new PostgresConnectionFactory(auth.ConnectionString));
                 services.AddSingleton<DatabaseStore>();
 
-                services.AddSingleton<TokenStore>(_ => new TokenStore());
-                services.AddSingleton<SupabaseClientProvider>();
-                services.AddSingleton<IUserContext>(sp => sp.GetRequiredService<SupabaseClientProvider>());
+                services.AddSingleton(tokens);
+                services.AddSingleton(auth);
+                services.AddSingleton<IUserContext>(auth);
                 services.AddSingleton<RealtimeHub>();
 
                 services.AddSingleton<ModLibraryService>();
@@ -187,26 +196,19 @@ public partial class App : Application
             return;
         }
 
-        // Phase B: try Supabase auth if configured
-        var supabase = _host.Services.GetRequiredService<SupabaseClientProvider>();
-        if (supabase.IsConfigured)
+        // Phase B: which person is this role? Needs the users.db_role column, so after
+        // the migrations. Without it the app still works, just without attribution,
+        // presence and mentions.
+        try
         {
-            try { await supabase.InitializeAsync(); }
-            catch (Exception ex) { Log.Error(ex, "Supabase init failed"); }
-
-            // Shown whenever there is no live session. With "Angemeldet bleiben" off
-            // (the default) that is every start, with the email prefilled so only the
-            // password has to be typed.
-            if (!supabase.IsAuthenticated)
-            {
-                var login = new Views.LoginWindow(supabase);
-                login.Owner = null;
-                login.ShowDialog();
-                // If the user skipped offline, continue without auth - single-user mode.
-            }
+            await auth.ResolveIdentityAsync(_host.Services.GetRequiredService<DatabaseStore>());
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Could not resolve the user behind role");
         }
         // Inject current user into all action_log writes
-        Core.Management.ActionLog.CurrentUser = supabase;
+        Core.Management.ActionLog.CurrentUser = auth;
 
         // ShutdownMode stays OnExplicitShutdown until MainWindow is shown, so anything
         // throwing before that point leaves a live process with no window and no way to
@@ -279,7 +281,7 @@ public partial class App : Application
         });
 
         // Phase C: realtime sync — partner's DB changes pushed to our UI
-        if (supabase.IsAuthenticated)
+        if (auth.IsAuthenticated)
         {
             var hub = _host.Services.GetRequiredService<RealtimeHub>();
             hub.OnAnyChange(() => Dispatcher.Invoke(mainVm.RefreshAfterScan));
@@ -308,28 +310,19 @@ public partial class App : Application
             mainVm.Presence = presence;
             presence.StateChanged += (_, _) => Dispatcher.Invoke(mainVm.RefreshPresence);
 
-            // Sequential on purpose. Mentions and presence open their own realtime
-            // channels, which requires the socket to already be connected — starting all
-            // three in parallel meant both reliably lost the race against the hub's
-            // ConnectAsync and died with "Socket must exist, was `Connect` called?",
-            // so @mentions and presence never worked at all.
+            // Mentions and presence only subscribe to the hub's notifications and write
+            // through the normal pool, so they do not depend on the listen connection
+            // being up yet - the hub keeps reconnecting on its own.
             _ = Task.Run(async () =>
             {
-                bool connected;
                 try
                 {
-                    connected = await hub.StartAsync();
+                    if (!await hub.StartAsync())
+                        Log.Warning("Realtime not connected yet, retrying in the background");
                 }
                 catch (Exception ex)
                 {
                     Log.Warning(ex, "Realtime hub start failed");
-                    return;
-                }
-
-                if (!connected)
-                {
-                    Log.Warning("Realtime socket unavailable — mentions and presence stay off");
-                    return;
                 }
 
                 try { await mentions.StartAsync(); }
@@ -341,7 +334,7 @@ public partial class App : Application
         }
 
         mainVm.RefreshAccountLabel();
-        supabase.UserChanged += (_, _) => Dispatcher.Invoke(mainVm.RefreshAccountLabel);
+        auth.UserChanged += (_, _) => Dispatcher.Invoke(mainVm.RefreshAccountLabel);
 
         var main = _host.Services.GetRequiredService<MainWindow>();
         main.DataContext = mainVm;
@@ -378,8 +371,8 @@ public partial class App : Application
     {
         await _host!.StopAsync().ConfigureAwait(false);
 
-        // DisposeAsync, not Dispose: several singletons (SupabaseClientProvider,
-        // RealtimeHub) implement only IAsyncDisposable, and the synchronous
+        // DisposeAsync, not Dispose: several singletons (RealtimeHub, PresenceService,
+        // MentionBroadcaster) implement only IAsyncDisposable, and the synchronous
         // ServiceProvider.Dispose() throws on those. IHost itself only declares
         // IDisposable, so go through the interface explicitly.
         if (_host is IAsyncDisposable asyncHost) await asyncHost.DisposeAsync().ConfigureAwait(false);

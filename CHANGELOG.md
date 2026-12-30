@@ -1,5 +1,39 @@
 # Änderungen
 
+## v1.2.0
+
+Eigener Postgres-Server statt Supabase. Supabase pausierte das kostenlose Projekt bei zu
+wenig Aktivität, und mit ihm Anmeldung, Live-Abgleich und die Datenbank.
+
+**Vor dem ersten Start:** Der Server muss eingerichtet und jede Person mit `add-user.sql`
+angelegt sein (siehe README). Angemeldet wird mit **Benutzername** statt E-Mail.
+
+### Neu
+
+- **Eigener Postgres-Server** mit Docker-Einrichtung in `deploy/postgres`: erzwungenes SSL,
+  eine Rolle pro Person, Umzugsskript von Supabase.
+- **Live-Abgleich über LISTEN/NOTIFY**, ebenso @Erwähnungen und die Anwesenheitsanzeige.
+  Die Verbindung baut sich nach Abbrüchen selbst neu auf.
+- **Server in der exe**: Eine eingebettete Konfiguration bringt die Serveradresse mit,
+  niemand muss mehr `appsettings.json` anfassen. Passwörter werden nie eingebettet.
+- **Ignorierte Ordner** je Bibliothek, z. B. Posen, die eine eigene Bibliothek bekommen.
+- Schnellere Scans nach dem Umsortieren: bekannte Archive behalten ihren Hash. Auf
+  Festplatten mit Suchzeit wird weniger parallel gelesen.
+
+### Behoben
+
+- Bilder mit der Endung **`.jfif`** wurden nicht als Vorschau erkannt. Chrome und Discord
+  speichern JPEGs so, und der Explorer zeigt sie als „JPG“ an.
+- Die Anwesenheitsanzeige aktualisierte sich nicht zuverlässig.
+
+### Geändert
+
+- Kein „Offline fortfahren“ mehr: Die Anmeldung ist jetzt der Datenbankzugang. Ein
+  Connection-String mit Passwort überspringt die Anmeldung weiterhin.
+- Abmelden startet die App neu.
+- Das Passwort steht nicht mehr in `appsettings.json`. „Angemeldet bleiben“ speichert es
+  verschlüsselt für das Windows-Konto.
+
 ## v1.1.1
 
 - Standardsortierung ist jetzt **Zuletzt hinzugefügt**. Beim Öffnen standen neue Mods

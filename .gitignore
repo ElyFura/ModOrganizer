@@ -23,11 +23,12 @@ x86/
 # outside the repo. These rules are the safety net for a copy placed next to
 # the binaries or in the working tree.
 #
-#   appsettings.json  Postgres connection string (incl. password) + Supabase anon key
-#   token.dat         DPAPI-encrypted Supabase access/refresh tokens
+#   appsettings.json  Postgres connection string (server; a password only for admin use)
+#   token.dat         DPAPI-encrypted Postgres login ("Angemeldet bleiben")
 appsettings.json
 appsettings.*.json
 !appsettings.Example.json
+!appsettings.build.example.json
 token.dat
 secrets.json
 *.secret
@@ -145,3 +146,9 @@ $RECYCLE.BIN/
 *~
 *.orig
 *.rej
+
+# --- IDE data sources --------------------------------------------------------
+# JetBrains keeps connection strings, passwords included, in here.
+.idea/dataSources.xml
+.idea/dataSources.local.xml
+.idea/dataSources/
