@@ -41,7 +41,7 @@ public sealed class PenumbraUserSnapshot
 }
 
 /// <summary>
-/// Pushes the current user's local Penumbra snapshot up to Supabase and
+/// Pushes the current user's local Penumbra snapshot up to the shared database and
 /// reads back every user's snapshot for cross-user inspection.
 /// One row per user; payload is the full snapshot serialized as JSON.
 /// </summary>

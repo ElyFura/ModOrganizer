@@ -22,11 +22,11 @@ public sealed class PostgresConnectionFactory : IDatabaseConnectionFactory, IDis
     }
 
     /// <summary>
-    /// Applies resilience defaults for a remote (Supabase) Postgres without overriding
+    /// Applies resilience defaults for a remote Postgres without overriding
     /// anything the user set explicitly in appsettings.json.
     ///
     /// Why each one matters over a ~35 ms WAN link:
-    /// - Keepalive/TcpKeepalive: Supabase drops silently idle sessions. Without keepalives
+    /// - Keepalive/TcpKeepalive: Servers, routers and NATs drop silently idle sessions. Without keepalives
     ///   the client keeps a dead socket in the pool and the next query dies with
     ///   "Timeout during reading attempt".
     /// - ConnectionIdleLifetime: prune pooled connections before the server does it for us.

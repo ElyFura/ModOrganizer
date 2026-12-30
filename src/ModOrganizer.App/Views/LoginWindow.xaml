@@ -21,9 +21,11 @@
             <TextBlock Text="FFXIV Mod Organizer" Style="{DynamicResource H1}" />
             <TextBlock Text="Anmelden an der gemeinsamen Mod-Bibliothek"
                        Style="{DynamicResource Caption}" Margin="0,4,0,0" />
+            <TextBlock x:Name="ServerText" Style="{DynamicResource Caption}" Margin="0,2,0,0"
+                       TextTrimming="CharacterEllipsis" />
         </StackPanel>
 
-        <!-- Remembered account: shown instead of the email box once one is saved -->
+        <!-- Remembered account: shown instead of the user box once one is saved -->
         <Border Grid.Row="1" x:Name="SavedAccountPanel" Visibility="Collapsed"
                 Background="{DynamicResource Bg2}" CornerRadius="6" Padding="12,10"
                 BorderBrush="{DynamicResource Border1}" BorderThickness="1">
@@ -31,16 +33,16 @@
                 <Button DockPanel.Dock="Right" Content="Anderer Benutzer" Padding="10,4" FontSize="11"
                         Click="SwitchUser_Click" VerticalAlignment="Center" />
                 <StackPanel VerticalAlignment="Center">
-                    <TextBlock Text="ANGEMELDET ALS" Style="{DynamicResource Label}" Margin="0,0,0,2" />
-                    <TextBlock x:Name="SavedEmailText" FontWeight="SemiBold"
+                    <TextBlock Text="ANMELDEN ALS" Style="{DynamicResource Label}" Margin="0,0,0,2" />
+                    <TextBlock x:Name="SavedUserText" FontWeight="SemiBold"
                                TextTrimming="CharacterEllipsis" />
                 </StackPanel>
             </DockPanel>
         </Border>
 
-        <StackPanel Grid.Row="2" x:Name="EmailPanel">
-            <TextBlock Text="E-MAIL" Style="{DynamicResource Label}" />
-            <TextBox x:Name="EmailBox" />
+        <StackPanel Grid.Row="2" x:Name="UserPanel">
+            <TextBlock Text="BENUTZERNAME" Style="{DynamicResource Label}" />
+            <TextBox x:Name="UserBox" />
         </StackPanel>
 
         <StackPanel Grid.Row="3" Margin="0,14,0,0">
@@ -51,23 +53,16 @@
 
         <StackPanel Grid.Row="4" Margin="0,14,0,0">
             <CheckBox x:Name="StaySignedInBox" Content="Angemeldet bleiben"
-                      ToolTip="Speichert das Anmelde-Token verschlüsselt für dieses Windows-Konto und überspringt diesen Dialog beim nächsten Start" />
-            <TextBlock Text="Ohne Haken wird nur die Email gespeichert — das Passwort wird bei jedem Start gefragt."
+                      ToolTip="Speichert das Passwort verschlüsselt für dieses Windows-Konto und überspringt diesen Dialog beim nächsten Start" />
+            <TextBlock Text="Ohne Haken wird nur der Benutzername gespeichert. Das Passwort wird bei jedem Start gefragt."
                        Style="{DynamicResource Caption}" TextWrapping="Wrap" Margin="0,6,0,0" />
         </StackPanel>
 
         <TextBlock Grid.Row="5" x:Name="ErrorText" Foreground="{DynamicResource Danger}"
                    Margin="0,12,0,0" TextWrapping="Wrap" VerticalAlignment="Top" />
 
-        <!-- Ohne Anmeldung wird der Penumbra-Stand nicht geteilt. Das war in der Praxis der
-             Grund, warum der andere Benutzer nichts sah. -->
-        <TextBlock Grid.Row="5" Style="{DynamicResource Caption}" TextWrapping="Wrap"
-                   VerticalAlignment="Bottom" Margin="0,0,0,2"
-                   Text="Nur angemeldet siehst du, was der andere Benutzer in Penumbra aktiv hat — und er deinen Stand." />
-
         <StackPanel Grid.Row="6" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
-            <Button Content="Offline fortfahren" Click="Skip_Click" Margin="0,0,8,0"
-                    ToolTip="Ohne Anmeldung siehst du deine Bibliothek, aber nichts vom anderen Benutzer — und dein Penumbra-Stand wird nicht geteilt." />
+            <Button Content="Beenden" Click="Cancel_Click" Margin="0,0,8,0" IsCancel="True" />
             <Button x:Name="SignInButton" Content="Anmelden" Click="SignIn_Click"
                     Style="{DynamicResource PrimaryButton}" IsDefault="True" Padding="18,7" />
         </StackPanel>

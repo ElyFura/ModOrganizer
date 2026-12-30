@@ -1,133 +1,175 @@
-using System.Collections.Concurrent;
 using System.Windows.Threading;
+using Dapper;
 using Microsoft.Extensions.Logging;
 using ModOrganizer.Core.Auth;
-using Supabase.Realtime.Models;
+using ModOrganizer.Core.Storage;
 
 namespace ModOrganizer.App.Services;
 
 /// <summary>
-/// Tracks online users in a shared "mo-users" Presence channel and exposes
-/// who's online + which mod they're viewing.
+/// Who is online and which mod they are looking at. Each client keeps a row in
+/// user_presence fresh with a heartbeat; a row older than <see cref="StaleAfter"/> counts
+/// as offline, so a client that crashed or lost its network drops out by itself.
+/// Changes that matter right away (joining, leaving, opening a mod) also send NOTIFY on
+/// <see cref="RealtimeHub.PresenceChannel"/>, so the other side does not wait for the poll.
 /// </summary>
 public sealed class PresenceService : IAsyncDisposable
 {
-    private readonly SupabaseClientProvider _supabase;
+    private static readonly TimeSpan Heartbeat = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan StaleAfter = TimeSpan.FromSeconds(45);
+
+    private readonly DatabaseStore _db;
     private readonly IUserContext _user;
+    private readonly RealtimeHub _hub;
     private readonly ILogger<PresenceService> _log;
     private readonly Dispatcher _dispatcher;
-    private readonly ConcurrentDictionary<Guid, PresenceState> _users = new();
+    private readonly CancellationTokenSource _cts = new();
+    private readonly object _gate = new();
 
-    private Supabase.Realtime.RealtimeChannel? _channel;
-    private dynamic? _presence; // typed wrapper varies across supabase-csharp versions
+    private Dictionary<Guid, PresenceState> _users = new();
     private long? _viewingModId;
-    private DispatcherTimer? _pollTimer;
+    private Task? _loop;
+    private bool _started;
 
     public event EventHandler? StateChanged;
 
-    public PresenceService(SupabaseClientProvider supabase, IUserContext user, ILogger<PresenceService> log)
+    public PresenceService(DatabaseStore db, IUserContext user, RealtimeHub hub, ILogger<PresenceService> log)
     {
-        _supabase = supabase;
+        _db = db;
         _user = user;
+        _hub = hub;
         _log = log;
         _dispatcher = Dispatcher.CurrentDispatcher;
     }
 
-    public IReadOnlyDictionary<Guid, PresenceState> OnlineUsers => _users;
+    public IReadOnlyDictionary<Guid, PresenceState> OnlineUsers
+    {
+        get { lock (_gate) return _users; }
+    }
 
     /// <summary>The current user's id, so the UI can mark "you" among the online users.</summary>
     public Guid? SelfId => _user.UserId;
 
     public async Task StartAsync()
     {
-        if (_supabase.Client?.Realtime is null || _user.UserId is not Guid uid) return;
+        if (_started || _user.UserId is null) return;
+        _started = true;
+
+        _hub.NotificationReceived += OnNotification;
+        await TrackSelfAsync(notify: true).ConfigureAwait(false);
+        await RefreshAsync().ConfigureAwait(false);
+
+        // A plain background loop rather than a DispatcherTimer: StartAsync runs on the
+        // thread pool, and a DispatcherTimer created there never ticks.
+        _loop = Task.Run(() => HeartbeatLoopAsync(_cts.Token));
+        _log.LogInformation("Presence started for user {Uid}", _user.UserId);
+    }
+
+    private async Task HeartbeatLoopAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(Heartbeat);
         try
         {
-            _channel = _supabase.Client.Realtime.Channel("mo-users");
-            _presence = _channel.Register<UserPresence>(uid.ToString());
-            await _channel.Subscribe();
-            await TrackSelfAsync();
-
-            // Simple poll — for 2 users, every 3s is plenty and avoids version-drift in event API
-            _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
-            _pollTimer.Tick += (_, _) => Sync();
-            _pollTimer.Start();
-            Sync();
-            _log.LogInformation("Presence joined for user {Uid}", uid);
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                await TrackSelfAsync(notify: false).ConfigureAwait(false);
+                await RefreshAsync().ConfigureAwait(false);
+            }
         }
-        catch (Exception ex)
-        {
-            _log.LogWarning(ex, "Presence start failed");
-        }
+        catch (OperationCanceledException) { }
     }
 
     public async Task SetViewingModAsync(long? modId)
     {
         if (_viewingModId == modId) return;
         _viewingModId = modId;
-        await TrackSelfAsync();
+        if (_started) await TrackSelfAsync(notify: true).ConfigureAwait(false);
     }
 
-    private async Task TrackSelfAsync()
+    private void OnNotification(string channel, string payload)
     {
-        if (_presence is null) return;
+        if (channel == RealtimeHub.PresenceChannel) _ = RefreshAsync();
+    }
+
+    private async Task TrackSelfAsync(bool notify)
+    {
+        if (_user.UserId is not Guid uid) return;
         try
         {
-            var self = new UserPresence
+            await using var conn = await _db.OpenAsync().ConfigureAwait(false);
+            await conn.ExecuteAsync("""
+                INSERT INTO user_presence (user_id, display_name, email, viewing_mod_id, last_seen)
+                VALUES (@uid, @name, @email, @mod, NOW())
+                ON CONFLICT (user_id) DO UPDATE
+                SET display_name   = EXCLUDED.display_name,
+                    email          = EXCLUDED.email,
+                    viewing_mod_id = EXCLUDED.viewing_mod_id,
+                    last_seen      = NOW()
+                """, new
             {
-                UserId = _user.UserId?.ToString() ?? "",
-                DisplayName = _user.DisplayName ?? _user.Email ?? "?",
-                Email = _user.Email ?? "",
-                ViewingModId = _viewingModId
-            };
-            await _presence.Track(self);
+                uid,
+                name = _user.DisplayName ?? _user.Email ?? "?",
+                email = _user.Email ?? "",
+                mod = _viewingModId
+            }).ConfigureAwait(false);
+
+            if (notify)
+                await conn.ExecuteAsync("SELECT pg_notify(@ch, @uid)",
+                    new { ch = RealtimeHub.PresenceChannel, uid = uid.ToString() }).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            _log.LogWarning(ex, "Presence track failed");
+            _log.LogWarning(ex, "Presence heartbeat failed");
         }
     }
 
-    private void Sync()
+    private async Task RefreshAsync()
     {
-        if (_presence is null) return;
         try
         {
-            var snapshot = _presence.CurrentState as System.Collections.IDictionary;
-            if (snapshot is null) return;
+            await using var conn = await _db.OpenAsync().ConfigureAwait(false);
+            var rows = await conn.QueryAsync<PresenceRow>("""
+                SELECT user_id AS UserId, display_name AS DisplayName, email AS Email,
+                       viewing_mod_id AS ViewingModId
+                FROM user_presence
+                WHERE last_seen > NOW() - make_interval(secs => @stale)
+                """, new { stale = StaleAfter.TotalSeconds }).ConfigureAwait(false);
 
-            var fresh = new Dictionary<Guid, PresenceState>();
-            foreach (System.Collections.DictionaryEntry kv in snapshot)
-            {
-                if (kv.Value is not System.Collections.IEnumerable list) continue;
-                UserPresence? p = null;
-                foreach (var item in list) p = item as UserPresence;
-                if (p is null) continue;
-                if (!Guid.TryParse(p.UserId, out var uid)) continue;
-                fresh[uid] = new PresenceState(uid, p.DisplayName, p.Email, p.ViewingModId);
-            }
+            var fresh = rows.ToDictionary(
+                r => r.UserId,
+                r => new PresenceState(r.UserId, r.DisplayName, r.Email, r.ViewingModId));
 
-            _users.Clear();
-            foreach (var (k, v) in fresh) _users[k] = v;
-
-            _dispatcher.BeginInvoke(() => StateChanged?.Invoke(this, EventArgs.Empty));
+            lock (_gate) _users = fresh;
+            _ = _dispatcher.BeginInvoke(() => StateChanged?.Invoke(this, EventArgs.Empty));
         }
         catch (Exception ex)
         {
-            _log.LogWarning(ex, "Presence sync failed");
+            _log.LogWarning(ex, "Presence refresh failed");
         }
     }
 
     public async ValueTask DisposeAsync()
     {
-        _pollTimer?.Stop();
-        try { if (_presence is not null) await _presence.Untrack(); } catch { }
-        try { _channel?.Unsubscribe(); } catch { }
+        _cts.Cancel();
+        _hub.NotificationReceived -= OnNotification;
+        if (!_started || _user.UserId is not Guid uid) return;
+
+        // Leave right away instead of lingering for StaleAfter on the other screen.
+        try
+        {
+            await using var conn = await _db.OpenAsync().ConfigureAwait(false);
+            await conn.ExecuteAsync("DELETE FROM user_presence WHERE user_id = @uid", new { uid })
+                .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            await conn.ExecuteAsync("SELECT pg_notify(@ch, @uid)",
+                    new { ch = RealtimeHub.PresenceChannel, uid = uid.ToString() })
+                .WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        }
+        catch { /* the row goes stale on its own */ }
     }
 
-    public sealed class UserPresence : BasePresence
+    private sealed class PresenceRow
     {
-        public string UserId { get; set; } = "";
+        public Guid UserId { get; set; }
         public string DisplayName { get; set; } = "";
         public string Email { get; set; } = "";
         public long? ViewingModId { get; set; }

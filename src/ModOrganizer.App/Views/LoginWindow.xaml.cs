@@ -5,65 +5,65 @@ namespace ModOrganizer.App.Views;
 
 public partial class LoginWindow : Window
 {
-    private readonly SupabaseClientProvider _supabase;
+    private readonly PostgresAuth _auth;
 
     public bool SignedIn { get; private set; }
-    public bool SkippedOffline { get; private set; }
 
-    public LoginWindow(SupabaseClientProvider supabase)
+    public LoginWindow(PostgresAuth auth)
     {
         InitializeComponent();
-        _supabase = supabase;
+        _auth = auth;
 
-        StaySignedInBox.IsChecked = supabase.StaySignedIn;
-        ApplySavedAccount(supabase.SavedEmail);
+        ServerText.Text = "Server: " + auth.ServerLabel;
+        StaySignedInBox.IsChecked = auth.StaySignedIn;
+        ApplySavedAccount(auth.SavedUser);
     }
 
     /// <summary>
-    /// With a remembered account the email box is replaced by a read-only chip, so the
+    /// With a remembered account the user box is replaced by a read-only chip, so the
     /// only thing left to type is the password.
     /// </summary>
-    private void ApplySavedAccount(string? email)
+    private void ApplySavedAccount(string? user)
     {
-        var hasSaved = !string.IsNullOrWhiteSpace(email);
+        var hasSaved = !string.IsNullOrWhiteSpace(user);
 
         SavedAccountPanel.Visibility = hasSaved ? Visibility.Visible : Visibility.Collapsed;
-        EmailPanel.Visibility = hasSaved ? Visibility.Collapsed : Visibility.Visible;
+        UserPanel.Visibility = hasSaved ? Visibility.Collapsed : Visibility.Visible;
 
         if (hasSaved)
         {
-            SavedEmailText.Text = email;
-            EmailBox.Text = email;
+            SavedUserText.Text = user;
+            UserBox.Text = user;
             Loaded += (_, _) => PasswordBox.Focus();
         }
         else
         {
-            EmailBox.Text = "";
-            Loaded += (_, _) => EmailBox.Focus();
+            UserBox.Text = "";
+            Loaded += (_, _) => UserBox.Focus();
         }
     }
 
-    /// <summary>"Anderer Benutzer": drop the remembered account and ask for an email again.</summary>
+    /// <summary>"Anderer Benutzer": drop the remembered account and ask for a name again.</summary>
     private void SwitchUser_Click(object sender, RoutedEventArgs e)
     {
-        _supabase.ForgetSavedEmail();
+        _auth.ForgetSavedUser();
         ApplySavedAccount(null);
         PasswordBox.Password = "";
         ErrorText.Text = "";
-        EmailBox.Focus();
+        UserBox.Focus();
     }
 
     private async void SignIn_Click(object sender, RoutedEventArgs e)
     {
         ErrorText.Text = "";
 
-        var email = EmailBox.Text.Trim();
+        var user = UserBox.Text.Trim();
         var password = PasswordBox.Password;
 
-        if (string.IsNullOrWhiteSpace(email))
+        if (string.IsNullOrWhiteSpace(user))
         {
-            ErrorText.Text = "Email ist erforderlich.";
-            EmailBox.Focus();
+            ErrorText.Text = "Benutzername ist erforderlich.";
+            UserBox.Focus();
             return;
         }
         if (string.IsNullOrWhiteSpace(password))
@@ -77,10 +77,8 @@ public partial class LoginWindow : Window
         SignInButton.Content = "Melde an…";
         try
         {
-            var ok = await _supabase.SignInAsync(email, password,
-                staySignedIn: StaySignedInBox.IsChecked == true);
-
-            if (ok)
+            var error = await _auth.SignInAsync(user, password, StaySignedInBox.IsChecked == true);
+            if (error is null)
             {
                 SignedIn = true;
                 DialogResult = true;
@@ -88,7 +86,7 @@ public partial class LoginWindow : Window
                 return;
             }
 
-            ErrorText.Text = "Anmeldung fehlgeschlagen — falsche Email oder falsches Passwort?";
+            ErrorText.Text = error;
             PasswordBox.Password = "";
             PasswordBox.Focus();
         }
@@ -103,9 +101,8 @@ public partial class LoginWindow : Window
         }
     }
 
-    private void Skip_Click(object sender, RoutedEventArgs e)
+    private void Cancel_Click(object sender, RoutedEventArgs e)
     {
-        SkippedOffline = true;
         DialogResult = false;
         Close();
     }

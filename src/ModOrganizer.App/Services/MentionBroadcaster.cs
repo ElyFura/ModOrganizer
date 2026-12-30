@@ -1,92 +1,99 @@
 using System.Text.Json;
+using Dapper;
 using Microsoft.Extensions.Logging;
 using ModOrganizer.Core.Auth;
 using ModOrganizer.Core.Comments;
-using Supabase.Realtime.Broadcast;
-using Supabase.Realtime.Models;
+using ModOrganizer.Core.Storage;
 
 namespace ModOrganizer.App.Services;
 
 /// <summary>
-/// Sends and receives @mention broadcasts via Supabase Realtime broadcast channels.
-/// Channel naming: "mentions:{userId}". One channel per user.
+/// Sends and receives @mentions over NOTIFY on <see cref="RealtimeHub.MentionChannel"/>.
+/// Everyone listens on the same channel; the payload names its target and each client
+/// keeps only what is addressed to it. Fine for a handful of users, and it needs no
+/// per-user channel names.
 /// </summary>
 public sealed class MentionBroadcaster : IAsyncDisposable
 {
-    private readonly SupabaseClientProvider _supabase;
+    // NOTIFY payloads must stay under 8000 bytes; a snippet is a preview, not the comment.
+    private const int MaxSnippetChars = 400;
+
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    private readonly DatabaseStore _db;
     private readonly IUserContext _user;
+    private readonly RealtimeHub _hub;
     private readonly ILogger<MentionBroadcaster> _log;
-    private Supabase.Realtime.RealtimeChannel? _myChannel;
+    private bool _started;
 
     public event EventHandler<MentionPayload>? MentionReceived;
 
-    public MentionBroadcaster(SupabaseClientProvider supabase, IUserContext user, ILogger<MentionBroadcaster> log)
+    public MentionBroadcaster(DatabaseStore db, IUserContext user, RealtimeHub hub, ILogger<MentionBroadcaster> log)
     {
-        _supabase = supabase;
+        _db = db;
         _user = user;
+        _hub = hub;
         _log = log;
     }
 
-    public async Task StartAsync()
+    public Task StartAsync()
     {
-        if (_supabase.Client?.Realtime is null || _user.UserId is not Guid uid) return;
+        if (_started || _user.UserId is null) return Task.CompletedTask;
+        _started = true;
+        _hub.NotificationReceived += OnNotification;
+        _log.LogInformation("Listening for mentions for {Uid}", _user.UserId);
+        return Task.CompletedTask;
+    }
+
+    private void OnNotification(string channel, string payload)
+    {
+        if (channel != RealtimeHub.MentionChannel || _user.UserId is not Guid self) return;
         try
         {
-            _myChannel = _supabase.Client.Realtime.Channel($"mentions:{uid}");
-            var broadcast = _myChannel.Register<BroadcastPayload>();
-            broadcast.AddBroadcastEventHandler((sender, ev) =>
+            var env = JsonSerializer.Deserialize<Envelope>(payload, Json);
+            if (env is null || env.TargetUserId != self) return;
+
+            MentionReceived?.Invoke(this, new MentionPayload
             {
-                try
-                {
-                    var current = broadcast.Current();
-                    if (current is null) return;
-                    MentionReceived?.Invoke(this, new MentionPayload
-                    {
-                        FromUserId = current.FromUserId,
-                        FromName = current.FromName,
-                        ModId = current.ModId,
-                        ModName = current.ModName,
-                        Snippet = current.Snippet,
-                        At = current.At
-                    });
-                }
-                catch (Exception ex)
-                {
-                    _log.LogWarning(ex, "Failed to handle mention payload");
-                }
+                FromUserId = env.FromUserId,
+                FromName = env.FromName,
+                ModId = env.ModId,
+                ModName = env.ModName,
+                Snippet = env.Snippet,
+                At = env.At
             });
-            await _myChannel.Subscribe();
-            _log.LogInformation("Listening for mentions on channel mentions:{Uid}", uid);
         }
         catch (Exception ex)
         {
-            _log.LogWarning(ex, "Mention channel subscribe failed");
+            _log.LogWarning(ex, "Failed to handle mention payload");
         }
     }
 
     public async Task SendAsync(IEnumerable<MentionedUser> targets, MentionPayload payload)
     {
-        if (_supabase.Client?.Realtime is null) return;
-        var body = new BroadcastPayload
-        {
-            FromUserId = payload.FromUserId,
-            FromName = payload.FromName,
-            ModId = payload.ModId,
-            ModName = payload.ModName,
-            Snippet = payload.Snippet,
-            At = payload.At
-        };
+        var snippet = payload.Snippet.Length > MaxSnippetChars
+            ? payload.Snippet[..MaxSnippetChars] + "…"
+            : payload.Snippet;
 
         foreach (var t in targets)
         {
             if (t.UserId == _user.UserId) continue; // don't notify yourself
             try
             {
-                var ch = _supabase.Client.Realtime.Channel($"mentions:{t.UserId}");
-                var bc = ch.Register<BroadcastPayload>();
-                if (ch.IsJoined == false)
-                    await ch.Subscribe();
-                await bc.Send("mention", body);
+                var body = JsonSerializer.Serialize(new Envelope
+                {
+                    TargetUserId = t.UserId,
+                    FromUserId = payload.FromUserId,
+                    FromName = payload.FromName,
+                    ModId = payload.ModId,
+                    ModName = payload.ModName,
+                    Snippet = snippet,
+                    At = payload.At
+                }, Json);
+
+                await using var conn = await _db.OpenAsync().ConfigureAwait(false);
+                await conn.ExecuteAsync("SELECT pg_notify(@ch, @body)",
+                    new { ch = RealtimeHub.MentionChannel, body }).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -95,17 +102,15 @@ public sealed class MentionBroadcaster : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (_myChannel is not null)
-        {
-            try { _myChannel.Unsubscribe(); } catch { }
-        }
-        await Task.CompletedTask;
+        _hub.NotificationReceived -= OnNotification;
+        return ValueTask.CompletedTask;
     }
 
-    public sealed class BroadcastPayload : BaseBroadcast
+    private sealed class Envelope
     {
+        public Guid TargetUserId { get; set; }
         public string FromUserId { get; set; } = "";
         public string FromName { get; set; } = "";
         public long ModId { get; set; }

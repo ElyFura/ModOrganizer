@@ -1,5 +1,6 @@
 using System.Windows;
 using ModOrganizer.App.Services;
+using Npgsql;
 
 namespace ModOrganizer.App.Views;
 
@@ -12,20 +13,35 @@ public partial class ConfigSetupWindow : Window
         InitializeComponent();
         _cfg = cfg;
         ConnBox.Text = cfg.Postgres.ConnectionString;
-        UrlBox.Text = cfg.Supabase.Url;
-        KeyBox.Text = cfg.Supabase.AnonKey;
     }
 
     private void Save_Click(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(ConnBox.Text))
+        ErrorText.Text = "";
+        var text = ConnBox.Text.Trim();
+
+        if (string.IsNullOrWhiteSpace(text))
         {
-            MessageBox.Show("Die Verbindungszeichenfolge ist Pflicht.", "Fehlt", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ErrorText.Text = "Die Verbindungszeichenfolge ist Pflicht.";
             return;
         }
-        _cfg.Postgres.ConnectionString = ConnBox.Text.Trim();
-        _cfg.Supabase.Url = UrlBox.Text.Trim();
-        _cfg.Supabase.AnonKey = KeyBox.Text.Trim();
+
+        try
+        {
+            var b = new NpgsqlConnectionStringBuilder(text);
+            if (string.IsNullOrWhiteSpace(b.Host))
+            {
+                ErrorText.Text = "Host fehlt, z. B. Host=mods.example.de";
+                return;
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            ErrorText.Text = "Die Verbindungszeichenfolge ist ungültig: " + ex.Message;
+            return;
+        }
+
+        _cfg.Postgres.ConnectionString = text;
         DialogResult = true;
         Close();
     }

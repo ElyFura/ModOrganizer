@@ -468,6 +468,59 @@ internal static class Migrations
             PRIMARY KEY (root_id, relative_path)
         );
         """),
+
+        // v13: plain Postgres instead of Supabase.
+        //
+        // Supabase paused the free project whenever it saw too little traffic, and with it
+        // went login, realtime and the database itself. Everything the app needs from it
+        // exists in Postgres already:
+        //
+        // - Identity: each person logs in with their own Postgres role. users.db_role links
+        //   that role to the existing user row, so ids from the Supabase era (and with them
+        //   comments, root paths, Penumbra state) stay attached to the same person.
+        // - Realtime: statement-level triggers send NOTIFY 'mo_changes' with the table name;
+        //   every client LISTENs on one dedicated connection. Statement-level on purpose: a
+        //   scan touching 2000 rows is one notification, not 2000.
+        // - Presence: a heartbeat table instead of a presence channel. A row older than the
+        //   heartbeat window simply counts as offline, so a crashed client cleans itself up.
+        (13, """
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS db_role TEXT;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_db_role
+            ON users(db_role) WHERE db_role IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS user_presence (
+            user_id        UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            display_name   TEXT NOT NULL,
+            email          TEXT NOT NULL DEFAULT '',
+            viewing_mod_id BIGINT,
+            last_seen      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE OR REPLACE FUNCTION mo_notify_change()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        BEGIN
+            PERFORM pg_notify('mo_changes', TG_TABLE_NAME);
+            RETURN NULL;
+        END;
+        $$;
+
+        DO $$
+        DECLARE
+            t TEXT;
+        BEGIN
+            FOREACH t IN ARRAY ARRAY['roots','root_paths','root_ignores','categories','mods',
+                                     'tags','mod_tags','mod_links','mod_comments','action_log',
+                                     'penumbra_user_state'] LOOP
+                EXECUTE format('DROP TRIGGER IF EXISTS mo_notify_change ON public.%I', t);
+                EXECUTE format(
+                    'CREATE TRIGGER mo_notify_change '
+                    'AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON public.%I '
+                    'FOR EACH STATEMENT EXECUTE FUNCTION mo_notify_change()', t);
+            END LOOP;
+        END $$;
+        """),
     };
 
     public static int CurrentVersion(NpgsqlConnection conn)
@@ -497,16 +550,45 @@ internal static class Migrations
         // advisory lock costs a single round trip to rule that out for good.
         Execute(conn, $"SELECT pg_advisory_lock({MigrationLockKey})");
 
+        // On a self-hosted server every person logs in with their own role, and all of
+        // them are members of mo_app, which owns the schema. Without switching to it, a
+        // migration run by one person would create tables owned by that person, and the
+        // other could no longer alter them.
+        var switchedRole = false;
         try
         {
+            if (ShouldUseOwnerRole(conn))
+            {
+                Execute(conn, $"SET ROLE {OwnerRole}");
+                switchedRole = true;
+            }
             ApplyPending(conn);
         }
         finally
         {
+            if (switchedRole)
+            {
+                try { Execute(conn, "RESET ROLE"); }
+                catch { /* the role dies with the session anyway */ }
+            }
             try { Execute(conn, $"SELECT pg_advisory_unlock({MigrationLockKey})"); }
             catch { /* the lock dies with the session anyway */ }
         }
     }
+
+    /// <summary>The group role that owns the app's schema on a self-hosted server.</summary>
+    public const string OwnerRole = "mo_app";
+
+    private static bool ShouldUseOwnerRole(NpgsqlConnection conn) =>
+        // CASE, not AND: pg_has_role throws for a role that does not exist, and SQL does
+        // not promise to evaluate AND left to right.
+        conn.ExecuteScalar<bool>($"""
+            SELECT CASE
+                WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{OwnerRole}')
+                THEN current_user <> '{OwnerRole}' AND pg_has_role(current_user, '{OwnerRole}', 'MEMBER')
+                ELSE FALSE
+            END
+            """);
 
     private static void Execute(NpgsqlConnection conn, string sql)
     {

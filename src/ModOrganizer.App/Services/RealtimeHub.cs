@@ -1,49 +1,52 @@
 using System.Windows.Threading;
 using Microsoft.Extensions.Logging;
-using Supabase.Realtime;
-using Supabase.Realtime.PostgresChanges;
-using static Supabase.Realtime.PostgresChanges.PostgresChangesOptions;
+using ModOrganizer.Core.Storage;
+using Npgsql;
 
 namespace ModOrganizer.App.Services;
 
 /// <summary>
-/// Subscribes to Supabase Realtime postgres_changes for the relevant tables and
-/// triggers a debounced refresh on the UI thread. One global handler — calls all
-/// registered callbacks. Coarse-grained but simple and covers the multi-user
-/// "see partner's changes immediately" need.
+/// Live sync over Postgres LISTEN/NOTIFY. One dedicated connection listens on the app's
+/// channels; triggers (migration v13) send 'mo_changes' whenever a synced table changes,
+/// and mentions and presence ride on their own channels.
+///
+/// A change triggers a debounced refresh on the UI thread. Coarse-grained but simple, and
+/// it covers the multi-user "see partner's changes immediately" need.
 /// </summary>
 public sealed class RealtimeHub : IAsyncDisposable
 {
-    private readonly SupabaseClientProvider _supabase;
+    public const string ChangesChannel = "mo_changes";
+    public const string MentionChannel = "mo_mention";
+    public const string PresenceChannel = "mo_presence";
+
+    private readonly IDatabaseConnectionFactory _factory;
     private readonly ILogger<RealtimeHub> _log;
     private readonly Dispatcher _dispatcher;
     private readonly DispatcherTimer _debouncer;
-    private readonly List<RealtimeChannel> _channels = new();
     private readonly List<Action> _handlers = new();
+    private readonly CancellationTokenSource _cts = new();
+    private readonly TaskCompletionSource<bool> _firstAttempt =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private static readonly string[] Tables =
-    {
-        "mods", "categories", "tags", "mod_tags",
-        "mod_links", "mod_comments", "action_log", "penumbra_user_state"
-    };
+    private Task? _loop;
+    private bool _everConnected;
 
     /// <summary>
-    /// False while the socket is down. Without this the app looked identical whether it was
-    /// receiving the other user's changes or had silently stopped hours ago - the one thing
-    /// a two-person setup must not leave ambiguous.
+    /// False while the listen connection is down. Without this the app looked identical
+    /// whether it was receiving the other user's changes or had silently stopped hours
+    /// ago - the one thing a two-person setup must not leave ambiguous.
     /// </summary>
     public bool IsConnected { get; private set; }
 
     /// <summary>Raised on the UI thread whenever <see cref="IsConnected"/> changes.</summary>
     public event EventHandler<bool>? ConnectionChanged;
 
-    private int _reconnectAttempt;
-    private bool _reconnecting;
-    private bool _disposed;
+    /// <summary>Every notification (channel, payload). Raised on a background thread.</summary>
+    public event Action<string, string>? NotificationReceived;
 
-    public RealtimeHub(SupabaseClientProvider supabase, ILogger<RealtimeHub> log)
+    public RealtimeHub(IDatabaseConnectionFactory factory, ILogger<RealtimeHub> log)
     {
-        _supabase = supabase;
+        _factory = factory;
         _log = log;
         _dispatcher = Dispatcher.CurrentDispatcher;
         _debouncer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
@@ -57,125 +60,92 @@ public sealed class RealtimeHub : IAsyncDisposable
         };
     }
 
-    /// <summary>Register a callback fired (debounced) when any subscribed table changes.</summary>
+    /// <summary>Register a callback fired (debounced) when any synced table changes.</summary>
     public void OnAnyChange(Action handler) => _handlers.Add(handler);
 
     /// <summary>
-    /// Connects the realtime socket and subscribes the tables we sync. Returns false if
-    /// the socket could not be established — callers that need their own channels
-    /// (mentions, presence) must not proceed in that case, because
-    /// <c>Realtime.Channel(...)</c> throws "Socket must exist, was `Connect` called?".
+    /// Starts the listen loop and waits for the first connection attempt. The loop keeps
+    /// reconnecting on its own, so false only means "not connected yet".
     /// </summary>
     public async Task<bool> StartAsync()
     {
-        if (_supabase.Client?.Realtime is null) return false;
-
-        var realtime = _supabase.Client.Realtime;
-
-        // The socket drops on standby, a WLAN hiccup or a Supabase restart. Nothing in the
-        // library reconnects by itself, so listen for the state change and do it here.
-        realtime.AddStateChangedHandler((_, state) => OnSocketState(state));
-
-        try { await realtime.ConnectAsync(); }
-        catch (Exception ex) { _log.LogWarning(ex, "Realtime connect failed"); return false; }
-
-        await SubscribeTablesAsync().ConfigureAwait(false);
-        SetConnected(true);
-        return true;
+        _loop ??= Task.Run(() => RunAsync(_cts.Token));
+        var first = await Task.WhenAny(_firstAttempt.Task, Task.Delay(TimeSpan.FromSeconds(20)))
+            .ConfigureAwait(false);
+        return first == _firstAttempt.Task && _firstAttempt.Task.Result;
     }
 
-    private async Task SubscribeTablesAsync()
+    private string ListenConnectionString()
     {
-        var realtime = _supabase.Client?.Realtime;
-        if (realtime is null) return;
+        // Outside the pool: this connection lives for the whole session and must not be
+        // handed to a query. Keepalive is what makes WaitAsync notice a dead link (standby,
+        // WLAN hiccup, server restart) instead of waiting on it forever.
+        var b = new NpgsqlConnectionStringBuilder(_factory.ConnectionString)
+        {
+            Pooling = false,
+            KeepAlive = 30,
+            TcpKeepAlive = true
+        };
+        return b.ConnectionString;
+    }
 
-        foreach (var table in Tables)
+    private async Task RunAsync(CancellationToken ct)
+    {
+        var attempt = 0;
+        while (!ct.IsCancellationRequested)
         {
             try
             {
-                var channel = realtime.Channel("realtime", "public", table);
-                channel.AddPostgresChangeHandler(ListenType.All, (_, _) => Schedule());
-                await channel.Subscribe();
-                _channels.Add(channel);
-                _log.LogInformation("Subscribed realtime: public.{Table}", table);
+                await using var conn = new NpgsqlConnection(ListenConnectionString());
+                await conn.OpenAsync(ct).ConfigureAwait(false);
+                conn.Notification += (_, e) => OnNotification(e.Channel, e.Payload);
+
+                await using (var cmd = new NpgsqlCommand(
+                    $"LISTEN {ChangesChannel}; LISTEN {MentionChannel}; LISTEN {PresenceChannel};", conn))
+                {
+                    await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+
+                var isReconnect = _everConnected;
+                _everConnected = true;
+                attempt = 0;
+                SetConnected(true);
+                _firstAttempt.TrySetResult(true);
+                _log.LogInformation(isReconnect ? "Realtime reconnected" : "Realtime listening");
+
+                // Whatever changed while we were away is not replayed, so pull once.
+                if (isReconnect) Schedule();
+
+                while (!ct.IsCancellationRequested)
+                    await conn.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
             }
             catch (Exception ex)
             {
-                _log.LogWarning(ex, "Realtime subscribe failed for {Table}", table);
-            }
-        }
-    }
-
-    private void OnSocketState(Supabase.Realtime.Constants.SocketState state)
-    {
-        switch (state)
-        {
-            case Supabase.Realtime.Constants.SocketState.Open:
-                _reconnectAttempt = 0;
-                SetConnected(true);
-                break;
-
-            case Supabase.Realtime.Constants.SocketState.Close:
-            case Supabase.Realtime.Constants.SocketState.Error:
                 SetConnected(false);
-                _ = ReconnectLoopAsync();
-                break;
-        }
-    }
+                _firstAttempt.TrySetResult(false);
 
-    /// <summary>
-    /// Reconnects with a capped backoff. Runs at most once at a time: several Close events
-    /// can arrive together, and a burst of parallel reconnects is how you get duplicate
-    /// channels and a refresh storm.
-    /// </summary>
-    private async Task ReconnectLoopAsync()
-    {
-        if (_disposed || _reconnecting) return;
-        _reconnecting = true;
+                attempt++;
+                var delay = TimeSpan.FromSeconds(Math.Min(60, Math.Pow(2, Math.Min(6, attempt))));
+                _log.LogWarning(ex, "Realtime connection lost, retry {N} in {Sec}s", attempt, delay.TotalSeconds);
 
-        try
-        {
-            while (!_disposed && !IsConnected)
-            {
-                _reconnectAttempt++;
-                var delay = TimeSpan.FromSeconds(Math.Min(60, Math.Pow(2, Math.Min(6, _reconnectAttempt))));
-                _log.LogInformation("Realtime down, reconnect attempt {N} in {Sec}s",
-                    _reconnectAttempt, delay.TotalSeconds);
-
-                await Task.Delay(delay).ConfigureAwait(false);
-                if (_disposed || IsConnected) break;
-
-                try
-                {
-                    var realtime = _supabase.Client?.Realtime;
-                    if (realtime is null) break;
-
-                    // Drop the old channels first; resubscribing on a fresh socket without
-                    // this leaves the previous ones registered and every change arrives twice.
-                    foreach (var ch in _channels)
-                    {
-                        try { ch.Unsubscribe(); } catch { }
-                    }
-                    _channels.Clear();
-
-                    await realtime.ConnectAsync().ConfigureAwait(false);
-                    await SubscribeTablesAsync().ConfigureAwait(false);
-                    SetConnected(true);
-
-                    // Whatever changed while we were away is not replayed, so pull once.
-                    Schedule();
-                    _log.LogInformation("Realtime reconnected");
-                }
-                catch (Exception ex)
-                {
-                    _log.LogWarning(ex, "Realtime reconnect attempt {N} failed", _reconnectAttempt);
-                }
+                try { await Task.Delay(delay, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
             }
         }
-        finally
-        {
-            _reconnecting = false;
-        }
+
+        SetConnected(false);
+    }
+
+    private void OnNotification(string channel, string payload)
+    {
+        if (channel == ChangesChannel) Schedule();
+
+        try { NotificationReceived?.Invoke(channel, payload); }
+        catch (Exception ex) { _log.LogWarning(ex, "Notification handler failed for {Channel}", channel); }
     }
 
     private void SetConnected(bool value)
@@ -196,13 +166,14 @@ public sealed class RealtimeHub : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        _disposed = true;
-        _debouncer.Stop();
-        foreach (var ch in _channels)
+        _cts.Cancel();
+        _dispatcher.BeginInvoke(() => _debouncer.Stop());
+        if (_loop is not null)
         {
-            try { ch.Unsubscribe(); } catch { }
+            try { await _loop.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            catch { /* shutting down either way */ }
         }
-        _channels.Clear();
-        await Task.CompletedTask;
+        // _cts deliberately not disposed: a loop that missed the 2s window may still
+        // read its token, and the process is about to end anyway.
     }
 }
