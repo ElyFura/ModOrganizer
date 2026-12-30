@@ -24,7 +24,7 @@ public sealed record PmpGroupEntry(string Name, string? Type, string OptionJson)
 
 public sealed class PmpInspector
 {
-    private static readonly string[] PreviewExtensions = { ".png", ".jpg", ".jpeg", ".webp", ".bmp" };
+    private static readonly string[] PreviewExtensions = { ".png", ".jpg", ".jpeg", ".jfif", ".jpe", ".webp", ".bmp" };
 
     private readonly string _previewCacheRoot;
 

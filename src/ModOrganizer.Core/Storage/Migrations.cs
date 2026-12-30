@@ -521,6 +521,17 @@ internal static class Migrations
             END LOOP;
         END $$;
         """),
+
+        // v14: .jfif (and the other JPEG aliases) are images.
+        //
+        // Chrome and Discord save downloads as .jfif, Explorer shows them as "JPG", and the
+        // scanner filed them under Other - so those mods had no preview although a JPEG sat
+        // right in the folder. Same story as .pose in v11: a scan only rewrites files whose
+        // size or timestamp changed, so the existing rows are relabelled here.
+        (14, """
+        UPDATE mod_files SET kind = 3
+        WHERE kind <> 3 AND lower(relative_path) ~ '\.(jfif|jpe|pjpeg|pjp)$';
+        """),
     };
 
     public static int CurrentVersion(NpgsqlConnection conn)

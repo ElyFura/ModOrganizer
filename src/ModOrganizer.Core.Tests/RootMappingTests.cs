@@ -271,4 +271,27 @@ public sealed class FileClassifierPoseTests
         FileClassifier.Classify("mod.ttmp2").Should().Be(ModFileKind.Ttmp2);
         FileClassifier.Classify("preview.png").Should().Be(ModFileKind.Image);
     }
+
+    // Chrome and Discord save JPEGs as .jfif; Explorer calls them JPG. They went to Other,
+    // and the mod showed no preview although its picture was right there.
+    [Theory]
+    [InlineData("WORSHIP.jfif")]
+    [InlineData("media_image0.JFIF")]
+    [InlineData("shot.jpe")]
+    [InlineData("shot.pjpeg")]
+    [InlineData("shot.pjp")]
+    [InlineData("Preview.JPG")]
+    public void JpegAliasesAreImages(string name)
+    {
+        FileClassifier.Classify(name).Should().Be(ModFileKind.Image);
+        FileClassifier.IsImage(name).Should().BeTrue();
+    }
+
+    [Fact]
+    public void NonImagesAreNotImages()
+    {
+        FileClassifier.IsImage("mod.pmp").Should().BeFalse();
+        FileClassifier.IsImage("readme.txt").Should().BeFalse();
+        FileClassifier.IsImage("noextension").Should().BeFalse();
+    }
 }

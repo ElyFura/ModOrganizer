@@ -926,13 +926,12 @@ public sealed partial class MainViewModel : ObservableObject
         var targetFolder = vm.Model.FolderAbsPath;
         if (!Directory.Exists(targetFolder)) return;
 
-        var imageExtensions = new[] { ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif" };
         bool any = false;
         foreach (var file in files)
         {
             if (!File.Exists(file)) continue;
             var ext = Path.GetExtension(file).ToLowerInvariant();
-            if (!imageExtensions.Contains(ext)) continue;
+            if (!Core.Scanning.FileClassifier.IsImage(file)) continue;
 
             var stem = vm.FolderName;
             var dest = Path.Combine(targetFolder, stem + ext);
