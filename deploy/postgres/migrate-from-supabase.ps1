@@ -14,22 +14,43 @@
 
     Afterwards add each person with add-user.sql.
 
+    Refuses to run against a target that already holds the app's tables: restoring twice
+    would duplicate every row.
+
+.PARAMETER Dump
+    Instead of -Source: a dump made beforehand (pg_dump --schema=public --format=custom),
+    e.g. extracted from a Supabase backup download. Use this when the Supabase project is
+    paused or unreachable; the dump and schema lookup steps are skipped.
+
+.PARAMETER TrgmSchema
+    With -Dump only: the schema pg_trgm lived in on Supabase. Default public.
+
 .PARAMETER Source
     Supabase connection URI. In Supabase: "Connect" > "Session pooler", with the database
     password filled in. The direct db.<ref>.supabase.co address is IPv6-only on the free
-    plan and usually unreachable from Docker.
+    plan and usually unreachable from Docker. A paused project is unreachable either way;
+    use -Dump then.
 
 .PARAMETER Target
     Admin URI of the new server, e.g.
     postgresql://postgres:<admin-passwort>@mods.example.de:5432/modorganizer?sslmode=require
+    Special characters in the password must be percent-encoded: # as %23, @ as %40,
+    : as %3A, / as %2F. An unencoded # cuts the URI off.
 
 .EXAMPLE
     .\migrate-from-supabase.ps1 `
         -Source 'postgresql://postgres.abcd:<pw>@aws-0-eu-central-1.pooler.supabase.com:5432/postgres' `
         -Target 'postgresql://postgres:<pw>@mods.example.de:5432/modorganizer?sslmode=require'
+
+.EXAMPLE
+    .\migrate-from-supabase.ps1 -Dump C:\Users\me\Downloads\modorganizer-public.dump `
+        -Target 'postgresql://postgres:<pw>@mods.example.de:5432/modorganizer?sslmode=require'
 #>
+[CmdletBinding(DefaultParameterSetName = 'Live')]
 param(
-    [Parameter(Mandatory)] [string] $Source,
+    [Parameter(Mandatory, ParameterSetName = 'Live')] [string] $Source,
+    [Parameter(Mandatory, ParameterSetName = 'Dump')] [string] $Dump,
+    [Parameter(ParameterSetName = 'Dump')] [string] $TrgmSchema = 'public',
     [Parameter(Mandatory)] [string] $Target,
     [string] $Image = 'postgres:17'
 )
@@ -49,16 +70,34 @@ function Invoke-Pg([string[]] $PgArgs) {
 }
 
 try {
-    Write-Host '1/4  Supabase-Daten sichern ...'
-    Invoke-Pg @('pg_dump', $Source, '--schema=public', '--no-owner', '--no-privileges',
-                '--format=custom', '--file=/work/supabase-public.dump')
+    # Before anything touches the target: a second restore would duplicate every row.
+    $existing = (& docker run --rm --add-host=host.docker.internal:host-gateway $Image psql $Target -At -c `
+        "SELECT to_regclass('public.mods') IS NOT NULL" | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'Ziel nicht erreichbar (siehe oben). Sonderzeichen im Passwort kodiert? # als %23.' }
+    if ($existing -eq 't') {
+        throw 'Das Ziel enthält schon App-Tabellen. Abgebrochen, damit nichts doppelt eingespielt wird.'
+    }
 
-    Write-Host '2/4  pg_trgm auf dem Ziel einrichten ...'
-    $schema = (& docker run --rm $Image psql $Source -At -c `
-        "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm'").Trim()
-    if ($LASTEXITCODE -ne 0) { throw 'Konnte das pg_trgm-Schema auf Supabase nicht lesen.' }
-    if (-not $schema) { $schema = 'public' }
-    Write-Host "     pg_trgm lag auf Supabase in Schema '$schema'"
+    if ($PSCmdlet.ParameterSetName -eq 'Dump') {
+        Write-Host '1/4  Vorhandenen Dump verwenden ...'
+        if (-not (Test-Path $Dump)) { throw "Dump nicht gefunden: $Dump" }
+        Copy-Item $Dump (Join-Path $work 'supabase-public.dump')
+
+        Write-Host '2/4  pg_trgm auf dem Ziel einrichten ...'
+        $schema = $TrgmSchema
+    }
+    else {
+        Write-Host '1/4  Supabase-Daten sichern ...'
+        Invoke-Pg @('pg_dump', $Source, '--schema=public', '--no-owner', '--no-privileges',
+                    '--format=custom', '--file=/work/supabase-public.dump')
+
+        Write-Host '2/4  pg_trgm auf dem Ziel einrichten ...'
+        $schema = (& docker run --rm $Image psql $Source -At -c `
+            "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm'").Trim()
+        if ($LASTEXITCODE -ne 0) { throw 'Konnte das pg_trgm-Schema auf Supabase nicht lesen.' }
+        if (-not $schema) { $schema = 'public' }
+        Write-Host "     pg_trgm lag auf Supabase in Schema '$schema'"
+    }
 
     # Unquoted on purpose: Windows PowerShell mangles double quotes inside arguments to
     # native programs, so only plain identifiers are accepted here.

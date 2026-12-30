@@ -28,6 +28,7 @@ x86/
 appsettings.json
 appsettings.*.json
 !appsettings.Example.json
+!appsettings.build.example.json
 token.dat
 secrets.json
 *.secret

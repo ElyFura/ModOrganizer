@@ -1,5 +1,7 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace ModOrganizer.App.Services;
 
@@ -61,22 +63,124 @@ public sealed class AppConfig
             "FFXIVModOrganizer",
             "appsettings.json");
 
+    /// <summary>
+    /// Name of the embedded build configuration (appsettings.build.json, see the csproj).
+    /// </summary>
+    internal const string BuildResourceName = "ModOrganizer.appsettings.build.json";
+
+    /// <summary>True when this exe carries an embedded build configuration.</summary>
+    [JsonIgnore]
+    public bool HasBuildDefaults { get; private set; }
+
+    private static readonly JsonSerializerOptions ReadOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true
+    };
+
+    private static readonly JsonDocumentOptions DocOptions = new()
+    {
+        CommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true
+    };
+
+    /// <summary>
+    /// Reads the local file and lays the embedded build configuration over it.
+    ///
+    /// Whatever the build file names wins: that is the point of it. A new release that
+    /// points at a new server must not be outvoted by the old address still sitting in
+    /// %LOCALAPPDATA% - otherwise every update means editing a JSON file on every PC.
+    /// Everything the build file leaves out (login name, "Angemeldet bleiben", UI) stays
+    /// local.
+    /// </summary>
     public static AppConfig Load(string? path = null)
     {
         path ??= DefaultPath();
-        if (!File.Exists(path)) return new AppConfig();
+
+        var root = new JsonObject();
+        if (File.Exists(path))
+        {
+            try { root = JsonNode.Parse(File.ReadAllText(path), documentOptions: DocOptions) as JsonObject ?? new(); }
+            catch { root = new JsonObject(); }
+        }
+
+        var build = ReadBuildDefaults();
+        if (build is not null) Merge(root, build);
+
+        AppConfig cfg;
+        try { cfg = root.Deserialize<AppConfig>(ReadOptions) ?? new AppConfig(); }
+        catch { cfg = new AppConfig(); }
+
+        cfg.HasBuildDefaults = build is not null;
+        return cfg;
+    }
+
+    private static JsonObject? ReadBuildDefaults()
+    {
         try
         {
-            var json = File.ReadAllText(path);
-            return JsonSerializer.Deserialize<AppConfig>(json, new JsonSerializerOptions
+            using var stream = typeof(AppConfig).Assembly.GetManifestResourceStream(BuildResourceName);
+            if (stream is null) return null;
+
+            if (JsonNode.Parse(stream, documentOptions: DocOptions) is not JsonObject build) return null;
+
+            // Personal state never comes from the build, even if someone put it there.
+            RemoveIgnoreCase(build, nameof(Auth));
+
+            // The csproj refuses to embed a password; this is the second line. The exe is
+            // downloadable by anyone, so a password in it would be public.
+            if (GetIgnoreCase(build, nameof(Postgres)) is JsonObject pg
+                && GetIgnoreCase(pg, nameof(PostgresConfig.ConnectionString)) is JsonValue v
+                && v.TryGetValue<string>(out var cs))
             {
-                PropertyNameCaseInsensitive = true
-            }) ?? new AppConfig();
+                var b = new Npgsql.NpgsqlConnectionStringBuilder(cs);
+                if (!string.IsNullOrEmpty(b.Password))
+                {
+                    b.Remove("Password");
+                    SetIgnoreCase(pg, nameof(PostgresConfig.ConnectionString), b.ConnectionString);
+                }
+            }
+
+            return build;
         }
         catch
         {
-            return new AppConfig();
+            // A broken embedded file must not keep the app from starting with the local one.
+            return null;
         }
+    }
+
+    /// <summary>Copies every value of <paramref name="source"/> into <paramref name="target"/>, recursing into objects.</summary>
+    private static void Merge(JsonObject target, JsonObject source)
+    {
+        foreach (var (key, value) in source.ToList())
+        {
+            if (value is JsonObject sourceChild && GetIgnoreCase(target, key) is JsonObject targetChild)
+                Merge(targetChild, sourceChild);
+            else
+                SetIgnoreCase(target, key, value?.DeepClone());
+        }
+    }
+
+    // Keys are matched without regard to case: the local file is written as "Postgres",
+    // a hand-written build file may say "postgres", and two spellings side by side would
+    // leave it to the deserializer which one wins.
+    private static string? FindKey(JsonObject obj, string key) =>
+        obj.Select(p => p.Key).FirstOrDefault(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase));
+
+    private static JsonNode? GetIgnoreCase(JsonObject obj, string key) =>
+        FindKey(obj, key) is { } k ? obj[k] : null;
+
+    private static void SetIgnoreCase(JsonObject obj, string key, JsonNode? value)
+    {
+        if (FindKey(obj, key) is { } existing) obj.Remove(existing);
+        obj[key] = value;
+    }
+
+    private static void RemoveIgnoreCase(JsonObject obj, string key)
+    {
+        if (FindKey(obj, key) is { } existing) obj.Remove(existing);
     }
 
     public void Save(string? path = null)

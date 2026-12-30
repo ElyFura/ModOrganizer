@@ -99,6 +99,26 @@ wird ignoriert.
 > Ein Connection-String **mit** Passwort überspringt die Anmeldung. Das ist für Admin- und
 > Einzelplatzbetrieb gedacht. Die App meldet sich dann als genau diese Rolle an.
 
+### Server in die exe einbetten
+
+Damit niemand nach einem Update oder auf einem neuen PC die `appsettings.json` anfassen
+muss, kann der Server beim Build in die exe wandern:
+
+1. `src/ModOrganizer.App/appsettings.build.example.json` nach `appsettings.build.json`
+   (gleicher Ordner) kopieren und den Server eintragen. Die Datei ist gitignored.
+2. Bauen oder veröffentlichen wie gewohnt. Der Build meldet „Eingebettete Konfiguration“.
+
+Beim Start gewinnen die eingebetteten Werte über die lokale Datei. Eine neue Version mit
+neuem Server wird also ohne Zutun übernommen. Was die Build-Datei nicht nennt
+(Benutzername, „Angemeldet bleiben“, Ansicht), bleibt lokal.
+
+**Kein Passwort eintragen:** Die exe ist öffentlich herunterladbar. Der Build bricht ab,
+sobald die Datei eines enthält.
+
+Für Releases über GitHub Actions den Inhalt der Datei als Repository-Secret
+`APPSETTINGS_BUILD_JSON` hinterlegen (**Settings → Secrets and variables → Actions**). Ohne
+Secret entsteht eine exe ohne Vorgabe, die wie bisher nach dem Server fragt.
+
 ### Bibliothek einrichten
 
 1. **Einstellungen → Bibliothek hinzufügen** und den Mod-Ordner wählen.

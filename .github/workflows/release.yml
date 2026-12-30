@@ -50,6 +50,22 @@ jobs:
       - name: Tests
         run: dotnet test src/ModOrganizer.Core.Tests/ModOrganizer.Core.Tests.csproj -c Release --nologo
 
+      # Server-Vorgabe fuer die exe (siehe appsettings.build.example.json). Kommt aus einem
+      # Secret, damit die Serveradresse nicht im Repository steht. Ohne Secret entsteht eine
+      # exe ohne Vorgabe, die wie bisher nach dem Server fragt.
+      - name: Konfiguration einbetten
+        shell: pwsh
+        env:
+          APPSETTINGS_BUILD_JSON: ${{ secrets.APPSETTINGS_BUILD_JSON }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:APPSETTINGS_BUILD_JSON)) {
+            Write-Host "Secret APPSETTINGS_BUILD_JSON nicht gesetzt - Release ohne eingebettete Konfiguration."
+            exit 0
+          }
+          $env:APPSETTINGS_BUILD_JSON | ConvertFrom-Json | Out-Null   # bricht bei kaputtem JSON ab
+          Set-Content src/ModOrganizer.App/appsettings.build.json $env:APPSETTINGS_BUILD_JSON -Encoding utf8
+          Write-Host "appsettings.build.json geschrieben."
+
       - name: Veroeffentlichen
         run: dotnet publish src/ModOrganizer.App/ModOrganizer.App.csproj -c Release -o publish --nologo
 
